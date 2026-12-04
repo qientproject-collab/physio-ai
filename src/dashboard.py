@@ -15,6 +15,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import urlparse
 
 os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "aim_physio_mpl"))
 
@@ -278,6 +279,16 @@ def draw_hud_overlay(frame_bgr: np.ndarray, text: str, detected: bool = True) ->
 
 
 # ─── Cached Singletons & Data Memoization ───
+# P1-3: MediaPipe landmarker tidak thread-safe; kunci akses per-analyzer
+import threading
+
+_ANALYZER_LOCKS: Dict[str, threading.Lock] = {
+    "posture": threading.Lock(),
+    "movement": threading.Lock(),
+    "gait": threading.Lock(),
+}
+
+
 @st.cache_resource(show_spinner=False)
 def get_posture_analyzer() -> PostureAnalyzer:
     return PostureAnalyzer()
@@ -309,7 +320,25 @@ def get_analyzer_for_mode(mode: str):
 
 
 # ─── File / GDrive Helpers ───
+# P1-3: SSRF guard — hanya izinkan URL drive.google.com (host valid)
+_GDRIVE_HOSTS = {"drive.google.com", "drive.google.com/uc"}
+
+
+def _validate_gdrive_url(url: str) -> bool:
+    """Return True hanya jika url adalah GDrive share link dari host resmi."""
+    if not url:
+        return False
+    try:
+        host = (urlparse(url).netloc or "").lower()
+    except Exception:
+        return False
+    return host in {"drive.google.com", "www.drive.google.com"}
+
+
 def extract_gdrive_id(url: str) -> Optional[str]:
+    # P1-3: blokir SSRF — tolak URL non-GDrive
+    if not _validate_gdrive_url(url):
+        return None
     if not url:
         return None
     m = re.search(r"/d/([a-zA-Z0-9_-]+)", url)
@@ -441,13 +470,15 @@ def _run_media_analysis(
     try:
         # P1-1: Mode override manual
         forced_mode = mode.lower() if mode != "Auto" else None
-        
+
         if not is_video or forced_mode == "posture":
             result["type"] = "posture"
             img = cv2.imread(local_path)
             if img is None:
                 raise ValueError("File bukan gambar atau video yang valid.")
-            rep = get_posture_analyzer().analyze_image(img)
+            # P1-3: kunci akses landmarker (tidak thread-safe)
+            with _ANALYZER_LOCKS["posture"]:
+                rep = get_posture_analyzer().analyze_image(img)
             data = asdict(rep)
             # Keep annotated preview so the user sees posture overlay even on upload
             vis_img = resize_frame(img, max_width=640)
@@ -463,11 +494,15 @@ def _run_media_analysis(
             result["data"] = data
         elif forced_mode == "movement" or (forced_mode is None and duration < 15.0):
             result["type"] = "movement"
-            rep = get_movement_analyzer().analyze_video(local_path, joint=joint, side=side)
+            # P1-3: kunci akses landmarker (tidak thread-safe)
+            with _ANALYZER_LOCKS["movement"]:
+                rep = get_movement_analyzer().analyze_video(local_path, joint=joint, side=side)
             result["data"] = asdict(rep)
         else:  # forced_mode == "gait" or (forced_mode is None and duration >= 15.0)
             result["type"] = "gait"
-            rep = get_gait_analyzer().analyze_video(local_path, pixel_scale=pixel_scale)
+            # P1-3: kunci akses landmarker (tidak thread-safe)
+            with _ANALYZER_LOCKS["gait"]:
+                rep = get_gait_analyzer().analyze_video(local_path, pixel_scale=pixel_scale)
             result["data"] = asdict(rep)
     except Exception as exc:
         result["error"] = str(exc)
@@ -1207,6 +1242,12 @@ def render_dashboard() -> None:
                     max_value=10.0,
                     value=0.5,
                     step=0.01,
+                )
+                # P1-3: hint kalibrasi cara mengukur pixel scale
+                st.caption(
+                    "💡 Kalibrasi: ukur objek diketahui di video (mis. panjang kaki 50 cm), "
+                    "hitung berapa pixel, lalu cm/pixel = panjang_cm / panjang_px. "
+                    "Default 0.5 = asumsi resolusi standar."
                 )
             # P0-2: Sisi L/R per klip
             upload_side = st.selectbox(
