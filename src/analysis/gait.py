@@ -212,7 +212,8 @@ class GaitAnalyzer:
                     if ts_r and ts_r[0] - hs_idx < len(times) // 2:
                         stance_times_r.append(times[min(ts_r[0], len(times)-1)] - times[hs_idx])
                 total_stance = sum(stance_times_l) + sum(stance_times_r)
-                total_cycle = (len(stance_times_l) + len(stance_times_r)) * (times[heel_strikes[-1]] - times[heel_strikes[0]] / max(len(heel_strikes)-1, 1)) if len(heel_strikes) > 1 else duration_s
+                mean_cycle_s = (times[heel_strikes[-1]] - times[heel_strikes[0]]) / max(len(heel_strikes) - 1, 1)
+                total_cycle = (len(stance_times_l) + len(stance_times_r)) * mean_cycle_s if len(heel_strikes) > 1 else duration_s
                 if total_cycle > 0 and total_stance > 0:
                     stance_ratio = min(0.8, max(0.3, total_stance / total_cycle))
         step_symmetry = 1.0
@@ -367,8 +368,8 @@ class GaitAnalyzer:
                                 "frame": frame_idx,
                                 "time_s": round(time_s, 3),
                                 "hip_flexion": sample["hip_flexion_deg"],
-                                "ankle_x": round(float(lm[31]["x"]), 1),
-                                "ankle_y": round(float(lm[31]["y"]), 1),
+                                "ankle_x": round(float(lm[27]["x"]), 1),
+                                "ankle_y": round(float(lm[27]["y"]), 1),
                             }
                         )
                 frame_idx += 1

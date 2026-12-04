@@ -208,6 +208,9 @@ class TestGaitAnalyzer(unittest.TestCase):
         self.assertEqual(metrics.knee_flexion_deg, 58.0)
         self.assertEqual(metrics.hip_flexion_deg, 32.0)
         self.assertGreaterEqual(metrics.step_symmetry, 0.9)
+        # Stance ratio should be in normal range (0.3-0.8), not clamped to boundary
+        self.assertGreater(metrics.stance_ratio, 0.4)
+        self.assertLess(metrics.stance_ratio, 0.75)
 
     def test_single_sample_no_nan(self):
         samples = [

@@ -21,22 +21,22 @@
       "frame": {"type": "int"},
       "time_s": {"type": "float", "unit": "seconds"},
       "hip_flexion": {"type": "float", "unit": "deg"},
-      "ankle_x": {"type": "float", "unit": "pixels", "description": "Ankle X position (MediaPipe landmark 31)"},
-      "ankle_y": {"type": "float", "unit": "pixels", "description": "Ankle Y position (MediaPipe landmark 31)"}
+      "ankle_x": {"type": "float", "unit": "pixels", "description": "Left ankle X position (MediaPipe landmark 27)"},
+      "ankle_y": {"type": "float", "unit": "pixels", "description": "Left ankle Y position (MediaPipe landmark 27)"}
     }
   },
   "icf_hal_mapping": {
     "description": "Armbian maps gait metrics to ICF domains and HAL protocols",
     "icf_domains": {
       "b730": {"name": "Walking", "related_metrics": ["stride_length_cm", "cadence_steps_per_min", "velocity_cm_per_s", "step_symmetry"]},
-      "b770": {"name": "Moving trunk", "related_metrics": ["knee_flexion_deg", "hip_flexion_deg"]},
+      "b770": {"name": "Gait pattern functions", "related_metrics": ["knee_flexion_deg", "hip_flexion_deg"]},
       "b740": {"name": "Moving upper limb", "related_metrics": []}
     },
     "hal_protocol_trigger": {
       "description": "Thresholds that trigger HAL protocol recommendations",
       "low_velocity": {"threshold": 80, "unit": "cm/s", "action": "Initiate HAL-assisted walking"},
       "low_symmetry": {"threshold": 0.8, "action": "Symmetric step training via HAL"},
-      "low_rom": {"metric": "knee_flexion_deg", "threshold": 90, "action": "ROM-focused HAL exercise"}
+      "low_rom": {"metric": "knee_flexion_deg", "threshold": 50, "action": "ROM-focused HAL exercise"}
     }
   },
   "case_study": {
