@@ -113,13 +113,14 @@ HALO_COLOR = (0, 0, 0)
 
 def _put_label(
     img: np.ndarray, text: str, org: Tuple[int, int], color: Tuple[int, int, int],
-    scale: float = 0.5, thickness: int = 1,
+    scale: float = 0.5, thickness: int = 1, halo: bool = True,
 ) -> None:
     """Text with a dark outline so it stays readable on any background.
     ASCII only: OpenCV Hershey fonts render '°' as '?'.
     """
-    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, HALO_COLOR,
-                thickness + 2, cv2.LINE_AA)
+    if halo:
+        cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, HALO_COLOR,
+                    thickness + 2, cv2.LINE_AA)
     cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color,
                 thickness, cv2.LINE_AA)
 
@@ -229,28 +230,31 @@ def draw_pose_skeleton(
     trunk = compute_trunk_curve(landmarks)
     if trunk:
         px, py = trunk["pelvis"]
-        top_y = int(min(trunk["head"][1], trunk["neck"][1]))
+        head_x, head_y = int(trunk["head"][0]), int(trunk["head"][1])
+        neck_x, neck_y = int(trunk["neck"][0]), int(trunk["neck"][1])
+        top_y = min(head_y, neck_y)
         plumb_top = max(0, top_y - 12)
         plumb_bot = min(h - 1, int(py) + 12)
+        label_font = max(0.5, font * 0.9)
 
-        # 1) Dynamic trunk midline: bends with head / shoulder / pelvis positions.
+        # 1) Dynamic trunk midline
         curve = np.array(trunk["curve"], dtype=np.int32).reshape(-1, 1, 2)
         cv2.polylines(frame_bgr, [curve], False, HALO_COLOR, line_w + 2, cv2.LINE_AA)
         cv2.polylines(frame_bgr, [curve], False, TRUNK_COLOR, line_w + 1, cv2.LINE_AA)
-        _put_label(
-            frame_bgr, f"Trunk {trunk['lean_deg']:+.1f}deg",
-            (int(trunk["head"][0]) + 10, max(top_y - 8, 14)), TRUNK_COLOR, scale=font,
-        )
+        # Label: sisi kiri atas frame, bukan di atas kepala (anti-terpotong)
+        trunk_label = f"Trunk {trunk['lean_deg']:+.1f}deg"
+        tx, ty = max(8, head_x - 110), max(20, top_y + 8)
+        _put_label(frame_bgr, trunk_label, (tx, ty), TRUNK_COLOR, scale=label_font, halo=True)
 
-        # 2) Gravity reference drawn ON TOP of the curve (a straight body would otherwise hide it):
-        #    truly vertical, anchored at the pelvis, dashed + dark halo => visible on any background.
+        # 2) Gravity plumb line (dashed, dark halo)
         _draw_dashed_line(
             frame_bgr, (int(px), plumb_bot), (int(px), plumb_top),
             PLUMB_COLOR, thickness=max(1, line_w), halo=True,
         )
         cv2.circle(frame_bgr, (int(px), int(py)), dot_r + 1, HALO_COLOR, -1, cv2.LINE_AA)
         cv2.circle(frame_bgr, (int(px), int(py)), max(2, dot_r - 1), PLUMB_COLOR, -1, cv2.LINE_AA)
-        _put_label(frame_bgr, "Ref", (int(px) + 6, plumb_bot), PLUMB_COLOR, scale=font * 0.85)
+        # Label "Ref" di samping garis, bukan di ujung bawah
+        _put_label(frame_bgr, "Ref", (int(px) + 8, top_y + 20), PLUMB_COLOR, scale=label_font, halo=True)
 
     # L/R = the SUBJECT's left/right (MediaPipe anatomical landmarks 11/23 = left, 12/24 = right)
     _draw_pair_lr(frame_bgr, landmarks.get(11), landmarks.get(12), font * 1.25, -10)
