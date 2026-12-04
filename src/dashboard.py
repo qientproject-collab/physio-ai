@@ -1331,6 +1331,7 @@ def render_dashboard() -> None:
 
         if st.session_state.wc_results:
             st.subheader("Hasil Real-time")
+            st.success(f"✅ {len(st.session_state.wc_results)} frame terproses. Form identitas + Generate Report ada di bawah.")
             st.json(st.session_state.wc_results[-5:], expanded=False)
 
             last_state = st.session_state.get("wc_last_state") or {}
@@ -1366,9 +1367,16 @@ def render_dashboard() -> None:
                     use_llm=use_llm,
                     key_prefix="wc",
                 )
+        elif not st.session_state.wc_running:
+            st.info("📌 **Cara pakai Webcam:** Klik **▶️ Start** → pasien berpose/bergerak → klik **⏹️ Stop** → hasil + form report muncul otomatis di sini.")
 
     # ─── Upload / GDrive ───
     elif source in ("📁 Upload File", "☁️ Google Drive URL"):
+        st.info(
+            "📌 **Cara pakai Upload:** Pilih file (foto .jpg/.png atau video .mp4/.mov) "
+            "→ analisa jalan **otomatis** → hasil + form identitas + tombol Generate Report muncul di bawah. "
+            "Tidak perlu klik tombol apa-apa setelah upload."
+        )
         with st.expander("Parameter Analisis Video (Opsional)", expanded=False):
             col_j, col_s = st.columns(2)
             with col_j:
