@@ -115,15 +115,9 @@ def _put_label(
     img: np.ndarray, text: str, org: Tuple[int, int], color: Tuple[int, int, int],
     scale: float = 0.5, thickness: int = 1,
 ) -> None:
-    """White text with dark shadow offset — readable on any background, no box.
-    ASCII only: OpenCV Hershey fonts render '°' as '?'.
+    """Plain text. ASCII only: OpenCV Hershey fonts render '°' as '?'.
     """
-    x, y = int(org[0]), int(org[1])
-    # Dark shadow (offset +2,+2)
-    cv2.putText(img, text, (x + 2, y + 2), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0),
-                thickness + 1, cv2.LINE_AA)
-    # White main text
-    cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255),
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color,
                 thickness, cv2.LINE_AA)
 
 
