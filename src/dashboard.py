@@ -1331,16 +1331,56 @@ def render_dashboard() -> None:
 
         if st.session_state.wc_results:
             st.subheader("Hasil Real-time")
-            st.success(f"✅ {len(st.session_state.wc_results)} frame terproses. Form identitas + Generate Report ada di bawah.")
-            st.json(st.session_state.wc_results[-5:], expanded=False)
-
             last_state = st.session_state.get("wc_last_state") or {}
             summary = last_state.get("summary")
-            if summary and summary.get("recommendations"):
-                st.markdown("**Rekomendasi Live:**")
-                for rec in summary["recommendations"]:
-                    st.write(f"• {rec}")
+            wc_mode = st.session_state.wc_mode
 
+            # ── Ringkasan metrik ──
+            st.success(f"✅ {len(st.session_state.wc_results)} frame terproses — {wc_mode}")
+            if summary:
+                metric_cols = st.columns(4)
+                if wc_mode == "Posture":
+                    metric_cols[0].metric("Shoulder Tilt", f"{summary.get('shoulder_tilt_deg', 0):.1f}°")
+                    metric_cols[1].metric("Head Tilt", f"{summary.get('head_tilt_deg', 0):.1f}°")
+                    metric_cols[2].metric("Pelvic Tilt", f"{summary.get('pelvic_tilt_deg', 0):.1f}°")
+                    metric_cols[3].metric("Asymmetry", f"{summary.get('asymmetry_score', 0):.2f}")
+                    st.caption(f"Spinal alignment: {summary.get('spinal_alignment', 'N/A')}")
+                elif wc_mode == "Movement":
+                    metric_cols[0].metric("Joint", str(summary.get('joint', '-')))
+                    metric_cols[1].metric("ROM", f"{summary.get('range_of_motion', 0):.1f}°")
+                    metric_cols[2].metric("Reps", str(summary.get('rep_count', 0)))
+                    metric_cols[3].metric("Avg Angle", f"{summary.get('avg_angle', 0):.1f}°")
+                elif wc_mode == "Gait":
+                    metric_cols[0].metric("Cadence", f"{summary.get('cadence_steps_per_min', 0):.0f} spm")
+                    metric_cols[1].metric("Stride", f"{summary.get('stride_length_cm', 0):.0f} cm")
+                    metric_cols[2].metric("Velocity", f"{summary.get('velocity_cm_per_s', 0):.0f} cm/s")
+                    metric_cols[3].metric("Symmetry", f"{summary.get('step_symmetry_ratio', 1.0):.2f}")
+                    if "knee_flexion_deg" in summary:
+                        st.caption(f"Knee flex: {summary.get('knee_flexion_deg', 0):.0f}° | Hip flex: {summary.get('hip_flexion_deg', 0):.0f}°")
+
+                # ── Chart (line chart dari history) ──
+                if len(st.session_state.wc_results) >= 2:
+                    if wc_mode == "Posture":
+                        st.caption("Postur per frame (°)")
+                        st.line_chart(st.session_state.wc_results, height=200)
+                    elif wc_mode == "Gait":
+                        gait_samples = [e for e in st.session_state.wc_results if "stride_est_cm" in e]
+                        if gait_samples:
+                            st.caption("Gait per sample (cm)")
+                            st.line_chart(gait_samples, height=200)
+                    elif wc_mode == "Movement":
+                        mov_angles = [e for e in st.session_state.wc_results if "angle" in e]
+                        if mov_angles:
+                            st.caption(f"{summary.get('joint','joint')} angle per frame (°)")
+                            st.line_chart(mov_angles, height=200)
+
+                # ── Rekomendasi ──
+                if summary.get("recommendations"):
+                    st.markdown("**Rekomendasi:**")
+                    for rec in summary["recommendations"]:
+                        st.write(f"• {rec}")
+
+            # ── CSV download ──
             wc_type = st.session_state.wc_mode.lower()
             wc_csv = analysis_to_csv(
                 wc_type,
@@ -1360,6 +1400,7 @@ def render_dashboard() -> None:
                 st.session_state.wc_last_state = None
                 st.rerun()
 
+            # ── Form identitas + Goniometer + ICF + Generate Report ──
             if summary:
                 render_ai_report_section(
                     st.session_state.wc_mode.lower(),
@@ -1367,6 +1408,8 @@ def render_dashboard() -> None:
                     use_llm=use_llm,
                     key_prefix="wc",
                 )
+            else:
+                st.warning("⚠️ Belum ada deteksi tubuh. Pastikan pasien terlihat penuh di kamera, lalu klik **▶️ Start** lagi.")
         elif not st.session_state.wc_running:
             st.info("📌 **Cara pakai Webcam:** Klik **▶️ Start** → pasien berpose/bergerak → klik **⏹️ Stop** → hasil + form report muncul otomatis di sini.")
 
