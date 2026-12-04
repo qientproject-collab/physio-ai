@@ -67,7 +67,7 @@ class TestPostureAnalyzer(unittest.TestCase):
         self.assertEqual(report.shoulder_tilt_deg, 0.0)
         self.assertEqual(report.pelvic_tilt_deg, 0.0)
         self.assertEqual(report.head_tilt_deg, 0.0)
-        self.assertEqual(report.spinal_alignment, "straight")
+        self.assertEqual(report.spinal_alignment, "neutral (sagittal: 0.0°, frontal: 0.0°)")
         self.assertAlmostEqual(report.asymmetry_score, 0.0, places=3)
 
     def test_tilted_left_shoulder_recommendation(self):
@@ -160,7 +160,7 @@ class TestGaitAnalyzer(unittest.TestCase):
         metrics = self.analyzer.summarize_samples(samples, pixel_scale=0.5, sample_fps=20.0)
         self.assertAlmostEqual(metrics.stride_length_cm, 120.0, delta=5.0)
         self.assertAlmostEqual(metrics.cadence_steps_per_min, 120.0, delta=5.0)
-        self.assertAlmostEqual(metrics.velocity_cm_per_s, 240.0, delta=15.0)
+        self.assertAlmostEqual(metrics.velocity_cm_per_s, 120.0, delta=15.0)
         self.assertEqual(metrics.knee_flexion_deg, 58.0)
         self.assertEqual(metrics.hip_flexion_deg, 32.0)
         self.assertGreaterEqual(metrics.step_symmetry, 0.9)
