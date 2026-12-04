@@ -443,7 +443,9 @@ def _run_media_analysis(
     joint: str = "knee", 
     pixel_scale: float = 0.5, 
     side: Optional[str] = None,
-    mode: str = "Auto"
+    mode: str = "Auto",
+    leg_length_cm: Optional[float] = None,
+    auto_calibrate: bool = False,
 ) -> Dict[str, Any]:
     img_ext = os.path.splitext(local_path)[1].lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
     is_video = False
@@ -502,7 +504,13 @@ def _run_media_analysis(
             result["type"] = "gait"
             # P1-3: kunci akses landmarker (tidak thread-safe)
             with _ANALYZER_LOCKS["gait"]:
-                rep = get_gait_analyzer().analyze_video(local_path, pixel_scale=pixel_scale)
+                # P2-1: auto-calibrate jika pixel_scale=None & auto_calibrate=True
+                rep = get_gait_analyzer().analyze_video(
+                    local_path,
+                    pixel_scale=pixel_scale,
+                    leg_length_cm=leg_length_cm,
+                    auto_calibrate=bool(auto_calibrate and pixel_scale is None),
+                )
             result["data"] = asdict(rep)
     except Exception as exc:
         result["error"] = str(exc)
@@ -515,27 +523,56 @@ def analyze_media_cached(
     file_hash: str, 
     local_path: str, 
     joint: str = "knee", 
-    pixel_scale: float = 0.5, 
+    pixel_scale: Optional[float] = 0.5, 
     side: Optional[str] = None,
-    mode: str = "Auto"
+    mode: str = "Auto",
+    leg_length_cm: Optional[float] = None,
+    auto_calibrate: bool = False,
 ) -> Dict[str, Any]:
-    return _run_media_analysis(local_path, joint=joint, pixel_scale=pixel_scale, side=side, mode=mode)
+    return _run_media_analysis(
+        local_path,
+        joint=joint,
+        pixel_scale=pixel_scale,
+        side=side,
+        mode=mode,
+        leg_length_cm=leg_length_cm,
+        auto_calibrate=auto_calibrate,
+    )
 
 
 def detect_and_analyze(
     local_path: str,
     joint: str = "knee",
-    pixel_scale: float = 0.5,
+    pixel_scale: Optional[float] = 0.5,
     side: Optional[str] = None,
     file_hash: Optional[str] = None,
     mode: str = "Auto",
+    leg_length_cm: Optional[float] = None,
+    auto_calibrate: bool = False,
 ) -> Dict[str, Any]:
     if file_hash is None and os.path.isfile(local_path):
         stat = os.stat(local_path)
         file_hash = f"{os.path.basename(local_path)}:{stat.st_size}:{int(stat.st_mtime_ns)}"
     if file_hash:
-        return analyze_media_cached(file_hash, local_path, joint=joint, pixel_scale=pixel_scale, side=side, mode=mode)
-    return _run_media_analysis(local_path, joint=joint, pixel_scale=pixel_scale, side=side, mode=mode)
+        return analyze_media_cached(
+            file_hash,
+            local_path,
+            joint=joint,
+            pixel_scale=pixel_scale,
+            side=side,
+            mode=mode,
+            leg_length_cm=leg_length_cm,
+            auto_calibrate=auto_calibrate,
+        )
+    return _run_media_analysis(
+        local_path,
+        joint=joint,
+        pixel_scale=pixel_scale,
+        side=side,
+        mode=mode,
+        leg_length_cm=leg_length_cm,
+        auto_calibrate=auto_calibrate,
+    )
 
 
 def analysis_to_csv(
@@ -1236,19 +1273,40 @@ def render_dashboard() -> None:
                     index=0,
                 )
             with col_s:
-                upload_scale = st.number_input(
-                    "Pixel Scale cm/px (untuk video Gait >= 15s)",
-                    min_value=0.01,
-                    max_value=10.0,
-                    value=0.5,
-                    step=0.01,
+                # P2-1: pilihan kalibrasi pixel scale
+                upload_scale_mode = st.radio(
+                    "Kalibrasi Pixel Scale (Gait)",
+                    ["Manual", "Auto-Calibrate"],
+                    horizontal=True,
+                    key="upload_scale_mode",
                 )
-                # P1-3: hint kalibrasi cara mengukur pixel scale
-                st.caption(
-                    "💡 Kalibrasi: ukur objek diketahui di video (mis. panjang kaki 50 cm), "
-                    "hitung berapa pixel, lalu cm/pixel = panjang_cm / panjang_px. "
-                    "Default 0.5 = asumsi resolusi standar."
-                )
+                if upload_scale_mode == "Manual":
+                    upload_scale = st.number_input(
+                        "Pixel Scale cm/px",
+                        min_value=0.01,
+                        max_value=10.0,
+                        value=0.5,
+                        step=0.01,
+                    )
+                    upload_leg_cm = None
+                    st.caption(
+                        "💡 Kalibrasi: ukur objek diketahui di video (mis. panjang kaki 50 cm), "
+                        "hitung berapa pixel, lalu cm/pixel = panjang_cm / panjang_px."
+                    )
+                else:
+                    upload_leg_cm = st.number_input(
+                        "Panjang tungkai cm (hip→ankle)",
+                        min_value=30.0,
+                        max_value=90.0,
+                        value=50.0,
+                        step=1.0,
+                        key="upload_leg_cm",
+                    )
+                    st.caption(
+                        "Auto-calibrate: ukur hip→ankle dari video, lalu cm/px = "
+                        f"tungkai_cm / tungkai_px. (asumsi dewasa ≈ 50 cm)"
+                    )
+                    upload_scale = None  # sinyal: gunakan auto-calibrate
             # P0-2: Sisi L/R per klip
             upload_side = st.selectbox(
                 "Sisi (opsional - biarkan 'Auto' untuk deteksi otomatis)",
@@ -1277,7 +1335,8 @@ def render_dashboard() -> None:
             if uploaded is not None:
                 raw_bytes = uploaded.getvalue()
                 file_hash, local_path = save_hashed_temp_file(raw_bytes, filename_hint=uploaded.name)
-                cache_key = f"{file_hash}:{upload_joint}:{upload_scale}:{upload_side}:{upload_mode}"
+                auto_cal = upload_scale is None
+                cache_key = f"{file_hash}:{upload_joint}:{upload_scale}:{upload_side}:{upload_mode}:{auto_cal}"
                 prev = st.session_state.get("last_analysis")
                 if not prev or prev.get("cache_key") != cache_key:
                     with st.spinner("Mendeteksi tipe & menganalisis..."):
@@ -1288,6 +1347,8 @@ def render_dashboard() -> None:
                             side=upload_side_param,
                             file_hash=file_hash,
                             mode=upload_mode,
+                            leg_length_cm=upload_leg_cm if auto_cal else None,
+                            auto_calibrate=auto_cal,
                         )
                     st.session_state.last_analysis = {
                         "cache_key": cache_key,
@@ -1299,6 +1360,7 @@ def render_dashboard() -> None:
             if gurl and st.button("⬇️ Download & Analyze"):
                 local_path = gdrive_download(gurl)
                 if local_path:
+                    auto_cal = upload_scale is None
                     with st.spinner("Mendeteksi tipe & menganalisis..."):
                         res = detect_and_analyze(
                             local_path,
@@ -1306,9 +1368,11 @@ def render_dashboard() -> None:
                             pixel_scale=upload_scale,
                             side=upload_side_param,
                             mode=upload_mode,
+                            leg_length_cm=upload_leg_cm if auto_cal else None,
+                            auto_calibrate=auto_cal,
                         )
                     st.session_state.last_analysis = {
-                        "cache_key": f"gdrive:{gurl}:{upload_joint}:{upload_scale}:{upload_side}:{upload_mode}",
+                        "cache_key": f"gdrive:{gurl}:{upload_joint}:{upload_scale}:{upload_side}:{upload_mode}:{auto_cal}",
                         "filename": os.path.basename(local_path),
                         "result": res,
                     }

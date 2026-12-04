@@ -71,6 +71,21 @@ class GaitAnalyzer:
         return ts
 
     @staticmethod
+    def estimate_pixel_scale(
+        hip_ankle_px: float, leg_length_cm: float = 50.0, frame_width_px: int = 0
+    ) -> float:
+        """P2-1: auto-calibration pixel scale dari panjang tungkai yang terdeteksi.
+
+        Asumsi anatomis: panjang tungkai (hip→ankle) ≈ 50 cm untuk dewasa (≈ 0.43 tinggi badan
+        rata-rata 165 cm). pixel_scale = panjang_cm / panjang_px.
+        Clamped ke [0.01, 10.0] agar outlier tidak merusak metrik gait.
+        """
+        if hip_ankle_px <= 0 or leg_length_cm <= 0:
+            return 0.0
+        scale = leg_length_cm / float(hip_ankle_px)
+        return max(0.01, min(scale, 10.0))
+
+    @staticmethod
     def _angle_3pt(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> float:
         a = p1 - p2
         b = p3 - p2
@@ -258,6 +273,8 @@ class GaitAnalyzer:
         sample_fps: int = 15,
         max_frames: int = 1000,
         pixel_scale: Optional[float] = None,
+        leg_length_cm: Optional[float] = None,
+        auto_calibrate: bool = False,
     ) -> GaitMetrics:
         scale = float(pixel_scale if pixel_scale is not None else self.pixel_scale)
         cap = cv2.VideoCapture(video_path)
@@ -293,6 +310,20 @@ class GaitAnalyzer:
 
         if len(samples) < 10:
             raise ValueError("Not enough valid frames. Ensure side-view video of full gait cycle.")
+
+        # P2-1: auto-calibration dari hip→ankle di sample pertama yang valid
+        if auto_calibrate and leg_length_cm and len(samples):
+            # Estimate hip-ankle px from the first sample's landmarks (in original px)
+            first = samples[0]
+            lm = first.get("landmarks", {})
+            hip_l, hip_r = lm.get(23, {}), lm.get(24, {})
+            ank_l, ank_r = lm.get(27, {}), lm.get(28, {})
+            hip_x = (hip_l.get("x", 0) + hip_r.get("x", 0)) / 2.0
+            hip_y = (hip_l.get("y", 0) + hip_r.get("y", 0)) / 2.0
+            ank_x = (ank_l.get("x", 0) + ank_r.get("x", 0)) / 2.0
+            ank_y = (ank_l.get("y", 0) + ank_r.get("y", 0)) / 2.0
+            hip_ankle_px = float(np.hypot(ank_x - hip_x, ank_y - hip_y))
+            scale = self.estimate_pixel_scale(hip_ankle_px, leg_length_cm=leg_length_cm)
 
         return self.summarize_samples(
             samples, pixel_scale=scale, sample_fps=effective_fps

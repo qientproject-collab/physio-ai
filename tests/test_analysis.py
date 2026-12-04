@@ -238,6 +238,17 @@ class TestGaitAnalyzer(unittest.TestCase):
         self.assertFalse(math.isnan(metrics.cadence_steps_per_min))
         self.assertEqual(metrics.stride_length_cm, 100.0)
 
+    def test_estimate_pixel_scale_from_leg_length(self):
+        """P2-1: auto-calibration pixel scale dari panjang tungkai terdeteksi."""
+        est = GaitAnalyzer.estimate_pixel_scale(hip_ankle_px=100.0, leg_length_cm=50.0)
+        self.assertAlmostEqual(est, 0.5, places=5)  # 50 cm / 100 px
+        # Clamped ke [0.01, 10.0]
+        self.assertEqual(GaitAnalyzer.estimate_pixel_scale(1.0, 50.0), 10.0)  # 50/1=50 -> clamp 10
+        self.assertEqual(GaitAnalyzer.estimate_pixel_scale(5000.0, 50.0), 0.01)  # 50/5000=0.01
+        # Degenerate input
+        self.assertEqual(GaitAnalyzer.estimate_pixel_scale(0.0, 50.0), 0.0)
+        self.assertEqual(GaitAnalyzer.estimate_pixel_scale(100.0, 0.0), 0.0)
+
 
 class TestReportGenerator(unittest.TestCase):
     def test_template_fallback_never_empty(self):
