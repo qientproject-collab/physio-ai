@@ -363,8 +363,8 @@ class PostureAnalyzer:
             )
         if scoliosis_status not in ("normal", "not_assessed"):
             recs.append(
-                f"Scoliosis screening: {scoliosis_status} frontal plane tilt ({scoliosis_diff:.1f}°). "
-                "Consult physical therapist for clinical evaluation."
+                f"Trunk Lean (Frontal): {scoliosis_status} ({scoliosis_diff:.1f}°). "
+                "Konsultasikan fisioterapis untuk evaluasi klinis."
             )
         if not recs:
             recs.append("Posture within normal range. Maintain current posture awareness.")

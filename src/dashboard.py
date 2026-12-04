@@ -781,7 +781,13 @@ def render_live_status(placeholder: Any, mode: str, state: dict, frame_count: in
             m2.metric("Head Tilt", f"{summary['head_tilt_deg']}°")
             m3.metric("Pelvic Tilt", f"{summary['pelvic_tilt_deg']}°")
             m4.metric("Spinal Alignment", summary["spinal_alignment"])
-            m5.metric("Scoliosis", summary.get("scoliosis_status", "normal"))
+            # P0-3: Rename "Scoliosis" → "Trunk Lean (Frontal)" + guardrail
+            scoliosis_status = summary.get("scoliosis_status", "normal")
+            if scoliosis_status == "not_assessed":
+                m5.metric("Trunk Lean (Frontal)", "N/A (side view)")
+            else:
+                m5.metric("Trunk Lean (Frontal)", scoliosis_status)
+            st.caption("⚠️ Screening bukan diagnosis. Konsultasi fisioterapis untuk evaluasi klinis.")
         elif mode == "Movement":
             m1, m2, m3, m4 = st.columns(4)
             m1.metric(
