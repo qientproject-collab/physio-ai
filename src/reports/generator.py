@@ -1,9 +1,12 @@
 """AI report generation using free local LLM via Ollama.
 No API key required. Falls back to template-based report if Ollama unavailable.
+P3: + ICF mapping + identitas pasien di report.
 """
 
 from typing import List, Optional
 import requests
+from src.icf import map_to_icf, icf_to_report_lines, icf_summary_label
+from src.patient import PatientIdentity
 
 # P0-4: Safety disclaimer - wajib di semua output
 SAFETY_DISCLAIMER = """
@@ -40,38 +43,119 @@ class ReportGenerator:
             return False
 
     def generate_posture_report(
-        self, patient_name: str, report_data: dict, recommendations: List[str]
+        self,
+        patient_name: str,
+        report_data: dict,
+        recommendations: List[str],
+        patient: Optional[PatientIdentity] = None,
     ) -> str:
-        """Generate posture report with automatic template fallback."""
+        """Generate posture report with ICF mapping + patient identity."""
+        patient = patient or PatientIdentity(name=patient_name)
+        icf_map = map_to_icf("posture", report_data)
         if self.use_llm and self.ollama_available:
-            prompt = self._posture_prompt(patient_name, report_data, recommendations)
+            prompt = self._posture_prompt(patient, report_data, recommendations, icf_map)
             llm_text = self._call_ollama(prompt)
             if llm_text:
-                # P0-4: Tambah disclaimer di akhir LLM output
-                return llm_text + SAFETY_DISCLAIMER
-        return self._posture_template(patient_name, report_data, recommendations) + SAFETY_DISCLAIMER
+                return self._assemble_report("posture", patient, report_data, recommendations, icf_map, llm_body=llm_text)
+        return self._assemble_report("posture", patient, report_data, recommendations, icf_map, llm_body=None)
 
     def generate_gait_report(
-        self, patient_name: str, gait_data: dict, recommendations: List[str]
+        self,
+        patient_name: str,
+        gait_data: dict,
+        recommendations: List[str],
+        patient: Optional[PatientIdentity] = None,
     ) -> str:
+        patient = patient or PatientIdentity(name=patient_name)
+        icf_map = map_to_icf("gait", gait_data)
         if self.use_llm and self.ollama_available:
-            prompt = self._gait_prompt(patient_name, gait_data, recommendations)
+            prompt = self._gait_prompt(patient, gait_data, recommendations, icf_map)
             llm_text = self._call_ollama(prompt)
             if llm_text:
-                # P0-4: Tambah disclaimer di akhir LLM output
-                return llm_text + SAFETY_DISCLAIMER
-        return self._gait_template(patient_name, gait_data, recommendations) + SAFETY_DISCLAIMER
+                return self._assemble_report("gait", patient, gait_data, recommendations, icf_map, llm_body=llm_text)
+        return self._assemble_report("gait", patient, gait_data, recommendations, icf_map, llm_body=None)
 
     def generate_movement_report(
-        self, patient_name: str, movement_data: dict, recommendations: List[str]
+        self,
+        patient_name: str,
+        movement_data: dict,
+        recommendations: List[str],
+        patient: Optional[PatientIdentity] = None,
     ) -> str:
+        patient = patient or PatientIdentity(name=patient_name)
+        icf_map = map_to_icf("movement", movement_data)
         if self.use_llm and self.ollama_available:
-            prompt = self._movement_prompt(patient_name, movement_data, recommendations)
+            prompt = self._movement_prompt(patient, movement_data, recommendations, icf_map)
             llm_text = self._call_ollama(prompt)
             if llm_text:
-                # P0-4: Tambah disclaimer di akhir LLM output
-                return llm_text + SAFETY_DISCLAIMER
-        return self._movement_template(patient_name, movement_data, recommendations) + SAFETY_DISCLAIMER
+                return self._assemble_report("movement", patient, movement_data, recommendations, icf_map, llm_body=llm_text)
+        return self._assemble_report("movement", patient, movement_data, recommendations, icf_map, llm_body=None)
+
+    def _assemble_report(
+        self,
+        report_type: str,
+        patient: PatientIdentity,
+        data: dict,
+        recs: List[str],
+        icf_map,
+        llm_body: Optional[str] = None,
+    ) -> str:
+        """Susun report lengkap: identitas + metrik + ICF + rekomendasi + disclaimer."""
+        lines: List[str] = []
+        # Identitas
+        lines.append(patient.to_report_block())
+        lines.append("")
+        # Header
+        title = {"posture": "POSTURE", "gait": "GAIT", "movement": "MOVEMENT"}.get(report_type, report_type.upper())
+        lines.append(f"REPORT {title} — {patient.name or 'Tanpa Nama'}")
+        lines.append("=" * 40)
+        # Body: LLM atau template
+        if llm_body:
+            lines.append(llm_body.strip())
+        else:
+            lines.extend(self._metric_lines(report_type, data))
+        # ICF mapping
+        lines.append("")
+        lines.extend(icf_to_report_lines(icf_map))
+        # Rekomendasi
+        lines.append("")
+        lines.append("REKOMENDASI TINDAK LANJUT:")
+        if recs:
+            lines.extend(f"• {r}" for r in recs)
+        else:
+            lines.append("• Metrik dalam rentang normal — pertahankan aktivitas rutin.")
+        # Disclaimer
+        lines.append("")
+        lines.append(SAFETY_DISCLAIMER.strip())
+        return "\n".join(lines)
+
+    def _metric_lines(self, report_type: str, data: dict) -> List[str]:
+        """Baris metrik per tipe report."""
+        if report_type == "posture":
+            return [
+                f"Kemiringan bahu: {data.get('shoulder_tilt_deg', 0)}°",
+                f"Kemiringan kepala: {data.get('head_tilt_deg', 0)}°",
+                f"Kemiringan panggul: {data.get('pelvic_tilt_deg', 0)}°",
+                f"Alignment tulang belakang: {data.get('spinal_alignment', 'unknown')}",
+                f"Trunk Lean (Frontal): {data.get('scoliosis_index', 0)}° ({data.get('scoliosis_status', 'normal')})",
+                f"Skor asimetri: {data.get('asymmetry_score', 0)}",
+            ]
+        if report_type == "gait":
+            return [
+                f"Stride length: {data.get('stride_length_cm', 0)} cm",
+                f"Cadence: {data.get('cadence_steps_per_min', 0)} langkah/menit",
+                f"Kecepatan: {data.get('velocity_cm_per_s', 0)} cm/detik",
+                f"Rasio stance: {data.get('stance_ratio', 0)}",
+                f"Simetri langkah: {data.get('step_symmetry', 0)}",
+                f"Fleksi lutut puncak: {data.get('knee_flexion_deg', 0)}°",
+                f"Fleksi pinggul puncak: {data.get('hip_flexion_deg', 0)}°",
+            ]
+        return [
+            f"Jumlah repetisi: {data.get('rep_count', 0)}",
+            f"Range of Motion (ROM): {data.get('range_of_motion', 0)}°",
+            f"Sudut minimum - puncak: {data.get('min_angle', 0)}° – {data.get('peak_angle', 0)}°",
+            f"Kecepatan sudut puncak: {data.get('peak_velocity', 0)}°/detik",
+        ]
 
     def _call_ollama(self, prompt: str) -> Optional[str]:
         try:
@@ -94,9 +178,12 @@ class ReportGenerator:
             pass
         return None
 
-    def _posture_prompt(self, name: str, data: dict, recs: List[str]) -> str:
+    def _posture_prompt(self, patient: "PatientIdentity", data: dict, recs: List[str], icf_map) -> str:
+        icf_block = "\n".join(icf_to_report_lines(icf_map)) if icf_map else "ICF: semua normal"
+        patient_block = patient.to_report_block()
         return f"""You are a physiotherapist writing a posture assessment report.
-Patient: {name}
+{patient_block}
+
 Findings:
 - Shoulder tilt: {data.get('shoulder_tilt_deg', 0)}° ({'left' if data.get('shoulder_tilt_deg', 0) > 0 else 'right'} shoulder lower)
 - Head tilt: {data.get('head_tilt_deg', 0)}°
@@ -105,22 +192,30 @@ Findings:
 - Trunk Lean (Frontal): {data.get('scoliosis_index', 0)}° ({data.get('scoliosis_status', 'normal')})
 - Asymmetry: {data.get('asymmetry_score', 0)}
 
+ICF mapping:
+{icf_block}
+
 Key issues: {', '.join(recs) if recs else 'None - posture within normal range'}
 
 Write a 150-200 word professional posture report in Indonesian.
 Structure: 
 1. Ringkasan (2-3 kalimat)
-2. Temuan utama (bullet points)
-3. Rekomendasi latihan spesifik
+2. Temuan utama (bullet points, referensi ICF domain)
+3. Rekomendasi latihan spesifik + tindak lanjut
+
 Be clinically specific. Reference joint angles and body planes (sagittal, frontal, transverse).
+Mention ICF domains (b145, d450, dll) yang terdampak.
 
 ⚠️ PENTING: Tambahkan disclaimer di akhir report:
 "Hasil ini bersifat skrining & edukasi, BUKAN diagnosis klinis. Konsultasikan fisioterapis/ahli untuk evaluasi & penanganan."
 """
 
-    def _gait_prompt(self, name: str, data: dict, recs: List[str]) -> str:
+    def _gait_prompt(self, patient: "PatientIdentity", data: dict, recs: List[str], icf_map) -> str:
+        icf_block = "\n".join(icf_to_report_lines(icf_map)) if icf_map else "ICF: semua normal"
+        patient_block = patient.to_report_block()
         return f"""You are a physiotherapist writing a gait analysis report.
-Patient: {name}
+{patient_block}
+
 Findings:
 - Stride length: {data.get('stride_length_cm', 0)} cm
 - Cadence: {data.get('cadence_steps_per_min', 0)} steps/min
@@ -130,90 +225,50 @@ Findings:
 - Peak knee flexion: {data.get('knee_flexion_deg', 0)}°
 - Peak hip flexion: {data.get('hip_flexion_deg', 0)}°
 
+ICF mapping:
+{icf_block}
+
 Key issues: {', '.join(recs) if recs else 'None - gait pattern normal'}
 
 Write a 150-200 word professional gait report in Indonesian.
 Structure:
 1. Ringkasan pola jalan
-2. Temuan biomekanik (referensikan angka)
-3. Rekomendasi latihan dan koreksi
+2. Temuan biomekanik (referensikan angka + ICF domain)
+3. Rekomendasi latihan dan koreksi + tindak lanjut
 Use clinical gait terminology. Reference phase (stance/swing) when appropriate.
+Mention ICF domains (d450, b730, b710) yang terdampak.
 
 ⚠️ PENTING: Tambahkan disclaimer di akhir report:
 "Hasil ini bersifat skrining & edukasi, BUKAN diagnosis klinis. Konsultasikan fisioterapis/ahli untuk evaluasi & penanganan."
 """
 
-    def _movement_prompt(self, name: str, data: dict, recs: List[str]) -> str:
+    def _movement_prompt(self, patient: "PatientIdentity", data: dict, recs: List[str], icf_map) -> str:
+        icf_block = "\n".join(icf_to_report_lines(icf_map)) if icf_map else "ICF: semua normal"
+        patient_block = patient.to_report_block()
         return f"""You are a physiotherapist writing a movement assessment report.
-Patient: {name}
+{patient_block}
+
 Findings:
 - Repetitions: {data.get('rep_count', 0)}
 - Range of motion: {data.get('range_of_motion', 0)}°
 - Peak angular velocity: {data.get('peak_velocity', 0)}°/s
 - Peak joint angle: {data.get('peak_angle', 0)}°
 
+ICF mapping:
+{icf_block}
+
 Key issues: {', '.join(recs) if recs else 'None - movement quality good'}
 
 Write a 100-150 word movement report in Indonesian.
 Structure:
 1. Ringkasan kualitas gerakan
-2. Temuan ROM dan kecepatan
-3. Rekomendasi perbaikan
+2. Temuan ROM dan kecepatan + ICF domain
+3. Rekomendasi perbaikan + tindak lanjut
 Reference specific joints and movement planes.
+Mention ICF domains (b710, b730, b760) yang terdampak.
 
 ⚠️ PENTING: Tambahkan disclaimer di akhir report:
 "Hasil ini bersifat skrining & edukasi, BUKAN diagnosis klinis. Konsultasikan fisioterapis/ahli untuk evaluasi & penanganan."
 """
 
-    def _posture_template(self, name: str, data: dict, recs: List[str]) -> str:
-        lines = [
-            f"REPORT POSTURE — {name}",
-            "=" * 40,
-            f"Kemiringan bahu: {data.get('shoulder_tilt_deg', 0)}°",
-            f"Kemiringan kepala: {data.get('head_tilt_deg', 0)}°",
-            f"Kemiringan panggul: {data.get('pelvic_tilt_deg', 0)}°",
-            f"Alignment tulang belakang: {data.get('spinal_alignment', 'unknown')}",
-            f"Trunk Lean (Frontal): {data.get('scoliosis_index', 0)}° ({data.get('scoliosis_status', 'normal')})",
-            f"Skor asimetri: {data.get('asymmetry_score', 0)}",
-            "",
-            "REKOMENDASI:",
-            *[f"• {r}" for r in recs],
-            "",
-            SAFETY_DISCLAIMER,
-        ]
-        return "\n".join(lines)
-
-    def _gait_template(self, name: str, data: dict, recs: List[str]) -> str:
-        lines = [
-            f"REPORT GAIT — {name}",
-            "=" * 40,
-            f"Stride length: {data.get('stride_length_cm', 0)} cm",
-            f"Cadence: {data.get('cadence_steps_per_min', 0)} langkah/menit",
-            f"Kecepatan: {data.get('velocity_cm_per_s', 0)} cm/detik",
-            f"Rasio stance: {data.get('stance_ratio', 0)}",
-            f"Simetri langkah: {data.get('step_symmetry', 0)}",
-            f"Fleksi lutut puncak: {data.get('knee_flexion_deg', 0)}°",
-            f"Fleksi pinggul puncak: {data.get('hip_flexion_deg', 0)}°",
-            "",
-            "REKOMENDASI:",
-            *[f"• {r}" for r in recs],
-            "",
-            SAFETY_DISCLAIMER,
-        ]
-        return "\n".join(lines)
-
-    def _movement_template(self, name: str, data: dict, recs: List[str]) -> str:
-        lines = [
-            f"REPORT MOVEMENT — {name}",
-            "=" * 40,
-            f"Jumlah repetisi: {data.get('rep_count', 0)}",
-            f"Range of Motion (ROM): {data.get('range_of_motion', 0)}°",
-            f"Sudut minimum - puncak: {data.get('min_angle', 0)}° – {data.get('peak_angle', 0)}°",
-            f"Kecepatan sudut puncak: {data.get('peak_velocity', 0)}°/detik",
-            "",
-            "REKOMENDASI:",
-            *[f"• {r}" for r in recs],
-            "",
-            SAFETY_DISCLAIMER,
-        ]
-        return "\n".join(lines)
+# Template lama digantikan oleh _assemble_report + _metric_lines (P3)

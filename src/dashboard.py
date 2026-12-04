@@ -635,18 +635,19 @@ def analysis_to_csv(
     return buf.getvalue()
 
 
-@st.cache_data(ttl=900, max_entries=32, show_spinner=False)
 def generate_report_cached(
-    report_type: str, patient_name: str, data_json: str, use_llm: bool = True
+    report_type: str, patient_name: str, data_json: str, use_llm: bool = True,
+    patient: "Optional[Any]" = None,
 ) -> str:
+    # P3: tanpa @st.cache_data karena patient (mutable dataclass) tidak hashable
     data = json.loads(data_json)
     recs = data.get("recommendations", [])
     gen = get_report_generator(use_llm=use_llm)
     if report_type == "posture":
-        return gen.generate_posture_report(patient_name, data, recs)
+        return gen.generate_posture_report(patient_name, data, recs, patient=patient)
     if report_type == "gait":
-        return gen.generate_gait_report(patient_name, data, recs)
-    return gen.generate_movement_report(patient_name, data, recs)
+        return gen.generate_gait_report(patient_name, data, recs, patient=patient)
+    return gen.generate_movement_report(patient_name, data, recs, patient=patient)
 
 
 # ─── Live Webcam Step Engine (Posture / Movement / Gait) ───
@@ -979,20 +980,62 @@ def _init_session_state() -> None:
 
 def render_ai_report_section(report_type: str, data: dict, use_llm: bool, key_prefix: str) -> None:
     st.divider()
-    patient = st.text_input("Nama Pasien (untuk AI Report)", "Fahmi", key=f"{key_prefix}_patient")
+    # P3: Form identitas pasien
+    st.subheader("👤 Identitas Pasien")
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        patient_name = st.text_input("Nama", "Fahmi", key=f"{key_prefix}_pat_name")
+        age = st.number_input("Usia", min_value=0, max_value=120, value=30, key=f"{key_prefix}_pat_age")
+        gender = st.selectbox("Gender", ["Laki-laki", "Perempuan", "Lainnya"], key=f"{key_prefix}_pat_gender")
+    with col2:
+        height_cm = st.number_input("Tinggi (cm)", min_value=0.0, max_value=250.0, value=None, key=f"{key_prefix}_pat_height")
+        weight_kg = st.number_input("Berat (kg)", min_value=0.0, max_value=300.0, value=None, key=f"{key_prefix}_pat_weight")
+        pain_vas = st.slider("Nyeri VAS (0-10)", 0, 10, 0, key=f"{key_prefix}_pat_vas")
+    with col3:
+        diagnosis = st.text_input("Keluhan / Diagnosis", "", key=f"{key_prefix}_pat_dx")
+        comorbid = st.text_input("Comorbiditas", "", key=f"{key_prefix}_pat_comorbid")
+        pain_loc = st.text_input("Lokasi Nyeri", "", key=f"{key_prefix}_pat_loc")
+
+    # P3: Tampilkan ICF mapping di UI
+    from src.icf import map_to_icf, icf_summary_label
+    icf_map = map_to_icf(report_type, data)
+    if icf_map:
+        st.info(f"📋 ICF: {icf_summary_label(icf_map)}")
+        with st.expander("Detail ICF Mapping", expanded=False):
+            for m in icf_map:
+                st.write(f"**[{m.code}]** Level {m.level}/4 — {m.descriptor}")
+                for r in m.recommendations:
+                    st.caption(f"  → {r}")
+    else:
+        st.success("✅ ICF: Semua metrik dalam rentang normal")
+
+    # Generate
+    from src.patient import PatientIdentity
+    patient_obj = PatientIdentity(
+        name=patient_name or "Tanpa Nama",
+        age=int(age),
+        gender="male" if gender == "Laki-laki" else ("female" if gender == "Perempuan" else "other"),
+        height_cm=float(height_cm) if height_cm else None,
+        weight_kg=float(weight_kg) if weight_kg else None,
+        diagnosis=diagnosis,
+        comorbidities=comorbid,
+        pain_vas=int(pain_vas),
+        pain_location=pain_loc,
+    )
     btn_label = "🤖 Generate AI Report (llama3 / Template)"
     if st.button(btn_label, key=f"{key_prefix}_gen_btn"):
         payload = {k: v for k, v in data.items() if k not in {"raw_landmarks", "joint_angles"}}
         with st.spinner("Menyusun laporan fisioterapi..."):
             text = generate_report_cached(
                 report_type,
-                patient,
+                patient_name,
                 json.dumps(payload, sort_keys=True, default=str),
                 use_llm=use_llm,
+                patient=patient_obj,
             )
             st.session_state.last_report_text = {
                 "key": key_prefix,
-                "patient": patient,
+                "patient": patient_name,
                 "type": report_type,
                 "text": text,
             }
@@ -1000,9 +1043,9 @@ def render_ai_report_section(report_type: str, data: dict, use_llm: bool, key_pr
     saved = st.session_state.get("last_report_text")
     if saved and saved.get("key") == key_prefix:
         st.success("Report siap!")
-        st.text_area("AI Report", saved["text"], height=260, key=f"{key_prefix}_report_area")
+        st.text_area("AI Report", saved["text"], height=320, key=f"{key_prefix}_report_area")
         st.download_button(
-            "📥 Unduh Report",
+            "📥 Unduh Report (.txt)",
             data=saved["text"],
             file_name=f"report_{saved['patient']}_{saved['type']}.txt",
             mime="text/plain",
