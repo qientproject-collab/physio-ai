@@ -107,7 +107,8 @@ def resize_frame(frame_bgr: np.ndarray, max_width: int = 640) -> np.ndarray:
 
 SKELETON_COLOR = (80, 220, 100)   # BGR green, drawn thin
 TRUNK_COLOR = (0, 215, 255)       # BGR yellow, dynamic trunk midline
-PLUMB_COLOR = (255, 255, 255)     # white gravity reference, always drawn on a dark halo
+TRUNK_LABEL_COLOR = (255, 0, 0)   # blue BGR
+PLUMB_COLOR = (255, 255, 255)     # white gravity reference
 HALO_COLOR = (0, 0, 0)
 
 
@@ -240,7 +241,7 @@ def draw_pose_skeleton(
         # Label: sisi kiri atas frame, bukan di atas kepala (anti-terpotong)
         trunk_label = f"Trunk {trunk['lean_deg']:+.1f}deg"
         tx, ty = max(8, head_x - 110), max(20, top_y + 8)
-        _put_label(frame_bgr, trunk_label, (tx, ty), TRUNK_COLOR, scale=label_font)
+        _put_label(frame_bgr, trunk_label, (tx, ty), TRUNK_LABEL_COLOR, scale=label_font)
 
         # 2) Gravity plumb line (dashed, dark halo)
         _draw_dashed_line(
