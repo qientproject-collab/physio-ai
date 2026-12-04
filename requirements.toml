@@ -1,0 +1,17 @@
+[package]
+name = "aim-physio"
+version = "0.2.0"
+description = "AI'm Physio — free AI-assisted posture, movement & gait analysis"
+requires = ["python3.12"]
+
+[dependencies]
+opencv-python = "*"
+mediapipe = "*"
+pandas = "*"
+scikit-learn = "*"
+numpy = "*"
+streamlit = "*"
+requests = "*"
+fastapi = "*"
+uvicorn = "*"
+python-multipart = "*"

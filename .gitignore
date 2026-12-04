@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Data & media
+*.mp4
+*.mov
+*.avi
+*.mp3
+data/raw/
+data/processed/
+out/
+*.jpg
+*.jpeg
+*.png
+*.webp
+
+# Reports & outputs
+reports/
+*.pdf
+*.docx
+
+# Environment
+.env
+.env.local
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Model files (large, download separately)
+models/*.task
+*.tflite
+
+# Streamlit
+.streamlit/

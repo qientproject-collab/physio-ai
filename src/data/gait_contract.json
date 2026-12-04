@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "contract_name": "aim-physio-gait-data",
+  "description": "Data contract between M4 (gait/pose analysis) and Armbian (ICF/HAL module). M4 produces this JSON; Armbian consumes it.",
+  "producer": "M4 — src/analysis/gait.py",
+  "consumer": "Armbian — icf_hal/",
+  "timestamp_format": "ISO 8601 UTC",
+  "gait_metrics": {
+    "stride_length_cm": {"type": "float", "unit": "cm", "description": "Mean horizontal stride length", "normal_adult": [100, 150]},
+    "cadence_steps_per_min": {"type": "float", "unit": "steps/min", "description": "Step rate", "normal_adult": [90, 120]},
+    "velocity_cm_per_s": {"type": "float", "unit": "cm/s", "description": "Walking speed", "normal_adult": [80, 150]},
+    "stance_ratio": {"type": "float", "range": [0.3, 0.7], "description": "Proportion of gait cycle in stance phase"},
+    "step_symmetry": {"type": "float", "range": [0.0, 1.0], "description": "1.0 = perfectly symmetric", "threshold_flag": 0.8},
+    "knee_flexion_deg": {"type": "float", "unit": "deg", "description": "Peak knee flexion during gait"},
+    "hip_flexion_deg": {"type": "float", "unit": "deg", "description": "Peak hip flexion during gait"}
+  },
+  "recommendations": {"type": "array[string]", "description": "List of human-readable therapy recommendations"},
+  "per_frame_data": {
+    "description": "Time-series data exported by GaitAnalyzer.export_dataframe()",
+    "columns": {
+      "frame": {"type": "int"},
+      "time_s": {"type": "float", "unit": "seconds"},
+      "hip_flexion": {"type": "float", "unit": "deg"},
+      "ankle_x": {"type": "float", "unit": "pixels", "description": "Ankle X position (MediaPipe landmark 31)"},
+      "ankle_y": {"type": "float", "unit": "pixels", "description": "Ankle Y position (MediaPipe landmark 31)"}
+    }
+  },
+  "icf_hal_mapping": {
+    "description": "Armbian maps gait metrics to ICF domains and HAL protocols",
+    "icf_domains": {
+      "b730": {"name": "Walking", "related_metrics": ["stride_length_cm", "cadence_steps_per_min", "velocity_cm_per_s", "step_symmetry"]},
+      "b770": {"name": "Moving trunk", "related_metrics": ["knee_flexion_deg", "hip_flexion_deg"]},
+      "b740": {"name": "Moving upper limb", "related_metrics": []}
+    },
+    "hal_protocol_trigger": {
+      "description": "Thresholds that trigger HAL protocol recommendations",
+      "low_velocity": {"threshold": 80, "unit": "cm/s", "action": "Initiate HAL-assisted walking"},
+      "low_symmetry": {"threshold": 0.8, "action": "Symmetric step training via HAL"},
+      "low_rom": {"metric": "knee_flexion_deg", "threshold": 90, "action": "ROM-focused HAL exercise"}
+    }
+  },
+  "case_study": {
+    "id": "stroke_kronik_2024",
+    "onset": "2024-01-14",
+    "description": "Chronic stroke patient — ICF/HAL end-to-end pipeline"
+  }
+}

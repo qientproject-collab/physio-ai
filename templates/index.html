@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI'm Physio</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh}
+.container{max-width:900px;margin:0 auto;padding:24px}
+h1{font-size:1.8rem;margin-bottom:8px}
+h1 span{color:#38bdf8}
+.subtitle{color:#94a3b8;margin-bottom:24px}
+.card{background:#1e293b;border-radius:12px;padding:20px;margin-bottom:16px}
+.card h2{font-size:1rem;color:#38bdf8;margin-bottom:12px}
+label{display:block;font-size:.85rem;color:#94a3b8;margin:8px 0 4px}
+input[type=file],input[type=text],input[type=number]{
+  width:100%;padding:10px;border-radius:8px;border:1px solid #334155;
+  background:#0f172a;color:#e2e8f0;font-size:.9rem}
+button{
+  padding:12px 24px;border-radius:8px;border:none;cursor:pointer;
+  font-weight:600;font-size:.95rem;margin-top:12px;transition:opacity .15s}
+button.primary{background:#38bdf8;color:#0f172a}
+button.primary:hover{opacity:.85}
+button:disabled{opacity:.4;cursor:not-allowed}
+#result{white-space:pre-wrap;font-family:monospace;font-size:.8rem;color:#a5f3fc;
+  max-height:400px;overflow-y:auto;padding:12px;background:#0f172a;border-radius:8px;
+  margin-top:12px;display:none}
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>AI'm <span>Physio</span></h1>
+  <p class="subtitle">Analisis postur, gait & ROM dengan AI — gratis via 9router</p>
+
+  <div class="card">
+    <h2>1. Upload Video (mp4, 720p+)</h2>
+    <label for="vid">Pilih video (sisi/dengan tripod statis)</label>
+    <input type="file" id="vid" accept=".mp4,.mov,.avi">
+    <button class="primary" id="btnAnalyze" disabled>Analisis Video</button>
+  </div>
+
+  <div class="card">
+    <h2>2. Konteks Pasien (opsional)</h2>
+    <label>Usia</label>
+    <input type="number" id="age" placeholder="45">
+    <label>Sisi terpengaruh</label>
+    <input type="text" id="side" placeholder="kiri / kanan / keduanya">
+    <label>Kondisi</label>
+    <input type="text" id="cond" placeholder="stroke iskemik fase kronik">
+    <button class="primary" id="btnAI" disabled>AI Assessment (9router)</button>
+  </div>
+
+  <div class="card" id="resultCard" style="display:none">
+    <h2>Hasil</h2>
+    <div id="result"></div>
+  </div>
+</div>
+<script>
+const vid=document.getElementById('vid');
+const btnA=document.getElementById('btnAnalyze');
+const btnI=document.getElementById('btnAI');
+const res=document.getElementById('result');
+const resCard=document.getElementById('resultCard');
+let lastBase=null;
+
+vid.onchange=()=>{btnA.disabled=!vid.files[0]};
+
+btnA.onclick=async()=>{
+  btnA.disabled=true;btnA.textContent='Menganalisis...';
+  res.style.display='block';res.textContent='Memproses video...';resCard.style.display='block';
+  try{
+    const fd=new FormData();fd.append('file',vid.files[0]);
+    const r=await fetch('/analyze/video',{method:'POST',body:fd});
+    const d=await r.json();
+    lastBase=d.csv_path?d.csv_path.split('/').pop().replace('_landmarks.csv',''):null;
+    res.textContent=JSON.stringify(d,null,2);
+    if(lastBase)btnI.disabled=false;
+  }catch(e){res.textContent='Error: '+e.message}
+  btnA.disabled=false;btnA.textContent='Analisis Video';
+};
+
+btnI.onclick=async()=>{
+  if(!lastBase)return;
+  btnI.disabled=true;btnI.textContent='AI thinking...';
+  const age=document.getElementById('age').value||null;
+  const side=document.getElementById('side').value||null;
+  const cond=document.getElementById('cond').value||'';
+  res.textContent='Menghubungi 9router...';
+  try{
+    const qs=new URLSearchParams({age:age||'',side:side||'',condition:cond}).toString();
+    const r=await fetch(`/ai_assess/${lastBase}?${qs}`,{method:'POST'});
+    res.textContent=await r.text();
+  }catch(e){res.textContent='Error: '+e.message}
+  btnI.disabled=false;btnI.textContent='AI Assessment (9router)';
+};
+</script>
+</body>
+</html>

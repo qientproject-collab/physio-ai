@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+python-multipart
+mediapipe
+opencv-python
+numpy
+pandas
+streamlit
+requests
+scikit-learn
+matplotlib
