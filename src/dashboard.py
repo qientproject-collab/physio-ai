@@ -1298,16 +1298,34 @@ def render_dashboard() -> None:
             if summary:
                 metric_cols = st.columns(4)
                 if wc_mode == "Posture":
+                    # Cek apakah hip terdeteksi di frame terakhir
+                    lm = last_state.get("landmarks") or []
+                    pelvis_ok = False
+                    if lm and hasattr(lm[0], "name"):
+                        hip_l = next((l for l in lm if getattr(l, "name", "") == "left_hip"), None)
+                        hip_r = next((l for l in lm if getattr(l, "name", "") == "right_hip"), None)
+                        pelvis_ok = (
+                            hip_l is not None and hip_r is not None
+                            and getattr(hip_l, "visibility", 0) > 0.5
+                            and getattr(hip_r, "visibility", 0) > 0.5
+                        )
+
                     metric_cols[0].metric("Shoulder Tilt", f"{summary.get('shoulder_tilt_deg', 0):.1f}°")
                     metric_cols[1].metric("Head Tilt", f"{summary.get('head_tilt_deg', 0):.1f}°")
-                    metric_cols[2].metric("Pelvic Tilt", f"{summary.get('pelvic_tilt_deg', 0):.1f}°")
+                    if pelvis_ok:
+                        metric_cols[2].metric("Pelvic Tilt", f"{summary.get('pelvic_tilt_deg', 0):.1f}°")
+                    else:
+                        metric_cols[2].metric("Pelvic Tilt", "N/A")
+                        st.warning("Hip tidak terdeteksi — pastikan pinggul terlihat penuh di frame. "
+                                   "Nilai pelvic tilt hanya valid jika kedua hip visible.")
                     metric_cols[3].metric("Asymmetry", f"{summary.get('asymmetry_score', 0):.2f}")
                     st.caption(f"Spinal alignment: {summary.get('spinal_alignment', 'N/A')}")
-                    st.caption(
-                        f"ℹ️ Pelvic tilt {summary.get('pelvic_tilt_deg', 0):.1f}° = sudut garis "
-                        f"hip-kiri ↔ hip-kanan terhadap horizontal. "
-                        f">5° asimetri; >10° perlu evaluasi klinis."
-                    )
+                    if pelvis_ok:
+                        st.caption(
+                            f"ℹ️ Pelvic tilt {summary.get('pelvic_tilt_deg', 0):.1f}° = sudut garis "
+                            f"hip-kiri ↔ hip-kanan terhadap horizontal. "
+                            f">5° asimetri; >10° perlu evaluasi klinis."
+                        )
                 elif wc_mode == "Movement":
                     metric_cols[0].metric("Joint", str(summary.get('joint', '-')))
                     metric_cols[1].metric("ROM", f"{summary.get('range_of_motion', 0):.1f}°")
