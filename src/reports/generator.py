@@ -7,6 +7,7 @@ from typing import List, Optional
 import requests
 from src.icf import map_to_icf, icf_to_report_lines, icf_summary_label
 from src.patient import PatientIdentity
+from src.goniometer import GoniometerSession, GoniometerEntry, cross_check
 
 # P0-4: Safety disclaimer - wajib di semua output
 SAFETY_DISCLAIMER = """
@@ -48,16 +49,17 @@ class ReportGenerator:
         report_data: dict,
         recommendations: List[str],
         patient: Optional[PatientIdentity] = None,
+        goni_entries: Optional[List[dict]] = None,
     ) -> str:
-        """Generate posture report with ICF mapping + patient identity."""
+        """Generate posture report with ICF mapping + patient identity + goniometer cross-check."""
         patient = patient or PatientIdentity(name=patient_name)
         icf_map = map_to_icf("posture", report_data)
         if self.use_llm and self.ollama_available:
             prompt = self._posture_prompt(patient, report_data, recommendations, icf_map)
             llm_text = self._call_ollama(prompt)
             if llm_text:
-                return self._assemble_report("posture", patient, report_data, recommendations, icf_map, llm_body=llm_text)
-        return self._assemble_report("posture", patient, report_data, recommendations, icf_map, llm_body=None)
+                return self._assemble_report("posture", patient, report_data, recommendations, icf_map, llm_body=llm_text, goni_entries=goni_entries)
+        return self._assemble_report("posture", patient, report_data, recommendations, icf_map, llm_body=None, goni_entries=goni_entries)
 
     def generate_gait_report(
         self,
@@ -65,6 +67,7 @@ class ReportGenerator:
         gait_data: dict,
         recommendations: List[str],
         patient: Optional[PatientIdentity] = None,
+        goni_entries: Optional[List[dict]] = None,
     ) -> str:
         patient = patient or PatientIdentity(name=patient_name)
         icf_map = map_to_icf("gait", gait_data)
@@ -72,8 +75,8 @@ class ReportGenerator:
             prompt = self._gait_prompt(patient, gait_data, recommendations, icf_map)
             llm_text = self._call_ollama(prompt)
             if llm_text:
-                return self._assemble_report("gait", patient, gait_data, recommendations, icf_map, llm_body=llm_text)
-        return self._assemble_report("gait", patient, gait_data, recommendations, icf_map, llm_body=None)
+                return self._assemble_report("gait", patient, gait_data, recommendations, icf_map, llm_body=llm_text, goni_entries=goni_entries)
+        return self._assemble_report("gait", patient, gait_data, recommendations, icf_map, llm_body=None, goni_entries=goni_entries)
 
     def generate_movement_report(
         self,
@@ -81,6 +84,7 @@ class ReportGenerator:
         movement_data: dict,
         recommendations: List[str],
         patient: Optional[PatientIdentity] = None,
+        goni_entries: Optional[List[dict]] = None,
     ) -> str:
         patient = patient or PatientIdentity(name=patient_name)
         icf_map = map_to_icf("movement", movement_data)
@@ -88,8 +92,8 @@ class ReportGenerator:
             prompt = self._movement_prompt(patient, movement_data, recommendations, icf_map)
             llm_text = self._call_ollama(prompt)
             if llm_text:
-                return self._assemble_report("movement", patient, movement_data, recommendations, icf_map, llm_body=llm_text)
-        return self._assemble_report("movement", patient, movement_data, recommendations, icf_map, llm_body=None)
+                return self._assemble_report("movement", patient, movement_data, recommendations, icf_map, llm_body=llm_text, goni_entries=goni_entries)
+        return self._assemble_report("movement", patient, movement_data, recommendations, icf_map, llm_body=None, goni_entries=goni_entries)
 
     def _assemble_report(
         self,
@@ -99,8 +103,9 @@ class ReportGenerator:
         recs: List[str],
         icf_map,
         llm_body: Optional[str] = None,
+        goni_entries: Optional[List[dict]] = None,
     ) -> str:
-        """Susun report lengkap: identitas + metrik + ICF + rekomendasi + disclaimer."""
+        """Susun report lengkap: identitas + metrik + goniometer + ICF + rekomendasi + disclaimer."""
         lines: List[str] = []
         # Identitas
         lines.append(patient.to_report_block())
@@ -114,6 +119,9 @@ class ReportGenerator:
             lines.append(llm_body.strip())
         else:
             lines.extend(self._metric_lines(report_type, data))
+        # Goniometer cross-check
+        if goni_entries:
+            lines.extend(self._goni_block(report_type, data, goni_entries))
         # ICF mapping
         lines.append("")
         lines.extend(icf_to_report_lines(icf_map))
@@ -128,6 +136,37 @@ class ReportGenerator:
         lines.append("")
         lines.append(SAFETY_DISCLAIMER.strip())
         return "\n".join(lines)
+
+    def _goni_block(self, report_type: str, data: dict, goni_entries: List[dict]) -> List[str]:
+        """Blok goniometer + cross-check di report."""
+        from src.goniometer import cross_check
+        lines = [""]
+        lines.append("GONIOMETER STATIS:")
+        for g in goni_entries:
+            lines.append(f"  • {g['joint']} {g['movement']} ({g.get('side','unilateral')}): {g.get('measured_deg',0)}°")
+        # Cross-check
+        if report_type == "movement":
+            ai_rom = float(data.get("range_of_motion", 0))
+            ai_joint = str(data.get("joint", "knee"))
+            g = next((x for x in goni_entries if x.get("joint") == ai_joint), None)
+            if g and ai_rom > 0:
+                cc = cross_check(ai_rom, float(g.get("measured_deg", 0)), joint=ai_joint)
+                icon = "✅" if cc["valid"] else "⚠️"
+                lines.append(
+                    f"  {icon} Cross-check {ai_joint}: AI={cc['ai_deg']}°  Goni={cc['goni_deg']}°  "
+                    f"Selisih={cc['diff_deg']}° ({cc['diff_pct']}%)"
+                )
+                if cc["note"]:
+                    lines.append(f"     → {cc['note']}")
+        elif report_type == "gait":
+            for jn in ["knee", "hip"]:
+                ai_val = float(data.get(f"{jn}_flexion_deg", 0))
+                g = next((x for x in goni_entries if x.get("joint") == jn and x.get("movement") == "flexion"), None)
+                if ai_val > 0 and g:
+                    cc = cross_check(ai_val, float(g.get("measured_deg", 0)), joint=jn)
+                    icon = "✅" if cc["valid"] else "⚠️"
+                    lines.append(f"  {icon} Cross-check {jn} flexion: AI={cc['ai_deg']}°  Goni={cc['goni_deg']}°  Selisih={cc['diff_deg']}°")
+        return lines
 
     def _metric_lines(self, report_type: str, data: dict) -> List[str]:
         """Baris metrik per tipe report."""

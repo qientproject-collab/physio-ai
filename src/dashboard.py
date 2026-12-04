@@ -638,16 +638,17 @@ def analysis_to_csv(
 def generate_report_cached(
     report_type: str, patient_name: str, data_json: str, use_llm: bool = True,
     patient: "Optional[Any]" = None,
+    goni_entries: "Optional[List[dict]]" = None,
 ) -> str:
     # P3: tanpa @st.cache_data karena patient (mutable dataclass) tidak hashable
     data = json.loads(data_json)
     recs = data.get("recommendations", [])
     gen = get_report_generator(use_llm=use_llm)
     if report_type == "posture":
-        return gen.generate_posture_report(patient_name, data, recs, patient=patient)
+        return gen.generate_posture_report(patient_name, data, recs, patient=patient, goni_entries=goni_entries)
     if report_type == "gait":
-        return gen.generate_gait_report(patient_name, data, recs, patient=patient)
-    return gen.generate_movement_report(patient_name, data, recs, patient=patient)
+        return gen.generate_gait_report(patient_name, data, recs, patient=patient, goni_entries=goni_entries)
+    return gen.generate_movement_report(patient_name, data, recs, patient=patient, goni_entries=goni_entries)
 
 
 # ─── Live Webcam Step Engine (Posture / Movement / Gait) ───
@@ -996,6 +997,66 @@ def render_ai_report_section(report_type: str, data: dict, use_llm: bool, key_pr
         comorbid = st.text_input("Comorbiditas", "", key=f"{key_prefix}_pat_comorbid")
         pain_loc = st.text_input("Lokasi Nyeri", "", key=f"{key_prefix}_pat_loc")
 
+    # P3: Goniometer input manual
+    from src.goniometer import GoniometerSession, cross_check, goni_report_lines, ROM_NORMAL
+    with st.expander("📐 Goniometer Statis (Input Manual)", expanded=False):
+        goni_session = GoniometerSession()
+        goni_joints = list(ROM_NORMAL.keys())
+        goni_added = st.session_state.get(f"{key_prefix}_goni", [])
+        for jn in goni_joints:
+            c1, c2, c3, c4 = st.columns([1.5, 1.5, 1, 1])
+            with c1:
+                mov_opts = list(ROM_NORMAL[jn].keys())
+                goni_mov = st.selectbox(f"Gerak {jn}", mov_opts, key=f"{key_prefix}_g_m_{jn}")
+            with c2:
+                goni_deg = st.number_input(
+                    f"{jn} {goni_mov} (°)",
+                    min_value=0.0, max_value=360.0, value=0.0,
+                    step=1.0, key=f"{key_prefix}_g_d_{jn}_{goni_mov}",
+                )
+            with c3:
+                goni_side = st.selectbox(f"Sisi {jn}", ["Unilateral", "Kiri", "Kanan"], key=f"{key_prefix}_g_s_{jn}")
+            with c4:
+                if st.button(f"+ Tambah {jn}", key=f"{key_prefix}_g_add_{jn}"):
+                    goni_added.append({
+                        "joint": jn, "movement": goni_mov,
+                        "measured_deg": float(goni_deg),
+                        "side": goni_side.lower(),
+                    })
+                    st.session_state[f"{key_prefix}_goni"] = goni_added
+        if goni_added:
+            st.write("**Entri goniometer:**")
+            for g in goni_added:
+                st.write(f"• {g['joint']} {g['movement']} ({g['side']}): {g['measured_deg']}°")
+            # Cross-check vs AI
+            if report_type == "movement":
+                ai_rom = data.get("range_of_motion", 0)
+                ai_joint = data.get("joint", "knee")
+                goni_for_joint = next((g for g in goni_added if g["joint"] == ai_joint), None)
+                if goni_for_joint:
+                    cc = cross_check(ai_rom, goni_for_joint["measured_deg"], joint=ai_joint)
+                    icon = "✅" if cc["valid"] else "⚠️"
+                    st.write(
+                        f"{icon} **Cross-check {ai_joint}:** AI={cc['ai_deg']}°  Goni={cc['goni_deg']}°  "
+                        f"Selisih={cc['diff_deg']}° ({cc['diff_pct']}%)"
+                    )
+                    if cc["note"]:
+                        st.caption(cc["note"])
+            elif report_type == "gait":
+                # Gait: periksa hip flexion & knee flexion dari data
+                for jn in ["knee", "hip"]:
+                    ai_val = data.get(f"{jn}_flexion_deg", 0)
+                    g = next((x for x in goni_added if x["joint"] == jn and x["movement"] == "flexion"), None)
+                    if ai_val > 0 and g:
+                        cc = cross_check(float(ai_val), g["measured_deg"], joint=jn)
+                        icon = "✅" if cc["valid"] else "⚠️"
+                        st.write(
+                            f"{icon} **Cross-check {jn} flexion (gait):** AI={cc['ai_deg']}°  Goni={cc['goni_deg']}°  "
+                            f"Selisih={cc['diff_deg']}°"
+                        )
+        else:
+            st.caption("Belum ada entri. Tambahkan pengukuran goniometer di atas.")
+
     # P3: Tampilkan ICF mapping di UI
     from src.icf import map_to_icf, icf_summary_label
     icf_map = map_to_icf(report_type, data)
@@ -1032,6 +1093,7 @@ def render_ai_report_section(report_type: str, data: dict, use_llm: bool, key_pr
                 json.dumps(payload, sort_keys=True, default=str),
                 use_llm=use_llm,
                 patient=patient_obj,
+                goni_entries=st.session_state.get(f"{key_prefix}_goni", []),
             )
             st.session_state.last_report_text = {
                 "key": key_prefix,
@@ -1043,7 +1105,7 @@ def render_ai_report_section(report_type: str, data: dict, use_llm: bool, key_pr
     saved = st.session_state.get("last_report_text")
     if saved and saved.get("key") == key_prefix:
         st.success("Report siap!")
-        st.text_area("AI Report", saved["text"], height=320, key=f"{key_prefix}_report_area")
+        st.text_area("AI Report", saved["text"], height=380, key=f"{key_prefix}_report_area")
         st.download_button(
             "📥 Unduh Report (.txt)",
             data=saved["text"],

@@ -152,5 +152,44 @@ class TestReportWithICF(unittest.TestCase):
         self.assertIn("tidak ada batasan", report.lower())
 
 
+class TestGoniometer(unittest.TestCase):
+    """P3: Goniometer statis input manual + cross-check."""
+
+    def test_cross_check_valid(self):
+        from src.goniometer import cross_check
+        cc = cross_check(ai_rom_deg=70, goni_deg=75, joint="knee")
+        self.assertTrue(cc["valid"])
+        self.assertEqual(cc["diff_deg"], 5.0)
+        self.assertEqual(cc["ai_deg"], 70.0)
+
+    def test_cross_check_invalid_large_diff(self):
+        from src.goniometer import cross_check
+        cc = cross_check(ai_rom_deg=50, goni_deg=80, joint="knee")
+        self.assertFalse(cc["valid"])
+        self.assertEqual(cc["diff_deg"], 30.0)
+
+    def test_cross_check_below_normal(self):
+        from src.goniometer import cross_check
+        cc = cross_check(ai_rom_deg=40, goni_deg=45, joint="knee")
+        self.assertIn("di bawah", cc["ai_status"])
+
+    def test_goni_session(self):
+        from src.goniometer import GoniometerSession
+        s = GoniometerSession()
+        s.add("knee", "flexion", 80, "left")
+        s.add("shoulder", "abduction", 160, "right")
+        d = s.to_dict()
+        self.assertEqual(len(d["entries"]), 2)
+        self.assertEqual(d["entries"][0]["joint"], "knee")
+
+    def test_goni_report_lines(self):
+        from src.goniometer import GoniometerSession, goni_report_lines
+        s = GoniometerSession()
+        s.add("knee", "flexion", 80, "unilateral")
+        lines = goni_report_lines(s, ai_results={"knee": {"rom_deg": 78}})
+        self.assertIn("GONIOMETER", lines[0])
+        self.assertTrue(any("80" in l for l in lines))
+
+
 if __name__ == "__main__":
     unittest.main()
