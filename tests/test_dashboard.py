@@ -79,6 +79,22 @@ class TestDashboardHelpers(unittest.TestCase):
         self.assertEqual(dashboard.sniff_media_extension(b"\x89PNG\r\n\x1a\n", ""), ".png")
         self.assertEqual(dashboard.sniff_media_extension(b"\x00\x00\x00\x18ftypmp42", ""), ".mp4")
 
+    def test_gdrive_ssrf_guard_rejects_non_gdrive_hosts(self):
+        """P1-3: extract_gdrive_id hanya terima host drive.google.com (blokir SSRF)."""
+        # Valid GDrive tetap diekstrak
+        self.assertEqual(
+            dashboard.extract_gdrive_id("https://www.drive.google.com/file/d/abc-1/view"),
+            "abc-1",
+        )
+        # Attack vector SSRF — semua harus None
+        self.assertIsNone(dashboard.extract_gdrive_id("http://localhost:9999/d/ATTACK"))
+        self.assertIsNone(dashboard.extract_gdrive_id("https://192.168.18.192/d/ABC"))
+        self.assertIsNone(dashboard.extract_gdrive_id("http://10.0.0.1/d/ABC"))
+        self.assertIsNone(dashboard.extract_gdrive_id("https://evil.com/d/ABC"))
+        self.assertIsNone(dashboard.extract_gdrive_id("https://drive.google.com.evil.com/d/ABC"))
+        self.assertIsNone(dashboard.extract_gdrive_id(""))
+        self.assertIsNone(dashboard.extract_gdrive_id("not-a-url"))
+
     def test_process_webcam_step_all_modes_and_history_cap(self):
         frame = np.zeros((480, 640, 3), dtype=np.uint8)
         lm = sample_landmarks()
