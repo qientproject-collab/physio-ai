@@ -923,6 +923,8 @@ def render_ai_report_section(report_type: str, data: dict, use_llm: bool, key_pr
             mime="text/plain",
             key=f"{key_prefix}_dl_btn",
         )
+        # P0-4: Safety disclaimer UI banner
+        st.warning("⚠️ **SCREENING BUKAN DIAGNOSIS** - Hasil ini bersifat skrining & edukasi. Konsultasikan fisioterapis/ahli untuk evaluasi klinis.")
 
 
 # ─── Main Streamlit UI ───
