@@ -113,15 +113,22 @@ HALO_COLOR = (0, 0, 0)
 
 def _put_label(
     img: np.ndarray, text: str, org: Tuple[int, int], color: Tuple[int, int, int],
-    scale: float = 0.5, thickness: int = 1, halo: bool = True,
+    scale: float = 0.5, thickness: int = 1, box: bool = True,
 ) -> None:
-    """Text with a dark outline so it stays readable on any background.
+    """Text with solid background box so it stays readable on any background.
     ASCII only: OpenCV Hershey fonts render '°' as '?'.
     """
-    if halo:
-        cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, HALO_COLOR,
-                    thickness + 2, cv2.LINE_AA)
-    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color,
+    (tw, th), baseline = cv2.getTextSize(
+        text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness
+    )
+    x, y = int(org[0]), int(org[1])
+    pad = 2
+    if box:
+        cv2.rectangle(img, (x - pad, y - th - pad), (x + tw + pad, y + baseline + pad),
+                      (20, 24, 28), -1)
+    cv2.putText(img, text, (x + 1, y + 1), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0),
+                thickness + 1, cv2.LINE_AA)
+    cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255),
                 thickness, cv2.LINE_AA)
 
 
@@ -244,7 +251,7 @@ def draw_pose_skeleton(
         # Label: sisi kiri atas frame, bukan di atas kepala (anti-terpotong)
         trunk_label = f"Trunk {trunk['lean_deg']:+.1f}deg"
         tx, ty = max(8, head_x - 110), max(20, top_y + 8)
-        _put_label(frame_bgr, trunk_label, (tx, ty), TRUNK_COLOR, scale=label_font, halo=True)
+        _put_label(frame_bgr, trunk_label, (tx, ty), TRUNK_COLOR, scale=label_font)
 
         # 2) Gravity plumb line (dashed, dark halo)
         _draw_dashed_line(
@@ -254,7 +261,7 @@ def draw_pose_skeleton(
         cv2.circle(frame_bgr, (int(px), int(py)), dot_r + 1, HALO_COLOR, -1, cv2.LINE_AA)
         cv2.circle(frame_bgr, (int(px), int(py)), max(2, dot_r - 1), PLUMB_COLOR, -1, cv2.LINE_AA)
         # Label "Ref" di samping garis, bukan di ujung bawah
-        _put_label(frame_bgr, "Ref", (int(px) + 8, top_y + 20), PLUMB_COLOR, scale=label_font, halo=True)
+        _put_label(frame_bgr, "Ref", (int(px) + 8, top_y + 20), PLUMB_COLOR, scale=label_font)
 
     # L/R = the SUBJECT's left/right (MediaPipe anatomical landmarks 11/23 = left, 12/24 = right)
     _draw_pair_lr(frame_bgr, landmarks.get(11), landmarks.get(12), font * 1.25, -10)
@@ -1184,6 +1191,7 @@ def render_dashboard() -> None:
                         max_width=stream_width,
                     )
                     st.session_state.wc_last_state = state
+                    state["frame_preview"] = vis_frame.copy()
                     st.image(vis_frame, channels="BGR", output_format="JPEG", width="stretch")
                     snap_ph = st.empty()
                     render_live_status(snap_ph, wc_mode, state, len(st.session_state.wc_results))
@@ -1254,6 +1262,8 @@ def render_dashboard() -> None:
                                 max_width=stream_width,
                             )
                             st.session_state.wc_last_state = state
+                            # Simpan frame overlay terakhir untuk ditampilkan setelah Stop
+                            state["frame_preview"] = vis_frame.copy()
 
                             img_ph.image(
                                 vis_frame,
@@ -1278,6 +1288,11 @@ def render_dashboard() -> None:
             summary = last_state.get("summary")
             wc_mode = st.session_state.wc_mode
 
+            # ── Tampilkan frame terakhir dengan overlay (skeleton + trunk + plumb) ──
+            if last_state.get("frame_preview") is not None:
+                st.markdown("**Frame terakhir (overlay):**")
+                st.image(last_state["frame_preview"], channels="BGR", width="stretch")
+
             # ── Ringkasan metrik ──
             st.success(f"✅ {len(st.session_state.wc_results)} frame terproses — {wc_mode}")
             if summary:
@@ -1288,6 +1303,11 @@ def render_dashboard() -> None:
                     metric_cols[2].metric("Pelvic Tilt", f"{summary.get('pelvic_tilt_deg', 0):.1f}°")
                     metric_cols[3].metric("Asymmetry", f"{summary.get('asymmetry_score', 0):.2f}")
                     st.caption(f"Spinal alignment: {summary.get('spinal_alignment', 'N/A')}")
+                    st.caption(
+                        f"ℹ️ Pelvic tilt {summary.get('pelvic_tilt_deg', 0):.1f}° = sudut garis "
+                        f"hip-kiri ↔ hip-kanan terhadap horizontal. "
+                        f">5° asimetri; >10° perlu evaluasi klinis."
+                    )
                 elif wc_mode == "Movement":
                     metric_cols[0].metric("Joint", str(summary.get('joint', '-')))
                     metric_cols[1].metric("ROM", f"{summary.get('range_of_motion', 0):.1f}°")
