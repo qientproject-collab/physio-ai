@@ -3,7 +3,9 @@ Upload 1 file (gambar/video), Google Drive link, atau Webcam Live (Posture/Movem
 Run: streamlit run src/dashboard.py
 """
 
+import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -12,7 +14,7 @@ import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "aim_physio_mpl"))
 
@@ -27,7 +29,7 @@ import streamlit as st
 
 from src.analysis.gait import GaitAnalyzer
 from src.analysis.movement import MovementAnalyzer
-from src.analysis.posture import PostureAnalyzer
+from src.analysis.posture import PostureAnalyzer, compute_trunk_curve
 from src.reports.generator import ReportGenerator
 
 UPLOAD_CACHE_DIR = Path(tempfile.gettempdir()) / "aim_physio_uploads"
@@ -102,14 +104,102 @@ def resize_frame(frame_bgr: np.ndarray, max_width: int = 640) -> np.ndarray:
     return frame_bgr.copy()
 
 
+SKELETON_COLOR = (80, 220, 100)   # BGR green, drawn thin
+TRUNK_COLOR = (0, 215, 255)       # BGR yellow, dynamic trunk midline
+PLUMB_COLOR = (255, 255, 255)     # white gravity reference, always drawn on a dark halo
+HALO_COLOR = (0, 0, 0)
+
+
+def _put_label(
+    img: np.ndarray, text: str, org: Tuple[int, int], color: Tuple[int, int, int],
+    scale: float = 0.5, thickness: int = 1,
+) -> None:
+    """Text with a dark outline so it stays readable on any background.
+    ASCII only: OpenCV Hershey fonts render '°' as '?'.
+    """
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, HALO_COLOR,
+                thickness + 2, cv2.LINE_AA)
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color,
+                thickness, cv2.LINE_AA)
+
+
+def _draw_dashed_line(
+    img: np.ndarray, p1: Tuple[int, int], p2: Tuple[int, int],
+    color: Tuple[int, int, int], thickness: int = 1, dash: int = 10, gap: int = 6,
+    halo: bool = True,
+) -> None:
+    x1, y1 = p1
+    x2, y2 = p2
+    length = float(np.hypot(x2 - x1, y2 - y1))
+    if length < 1:
+        return
+    ux, uy = (x2 - x1) / length, (y2 - y1) / length
+    pos = 0.0
+    while pos < length:
+        end = min(pos + dash, length)
+        a = (int(x1 + ux * pos), int(y1 + uy * pos))
+        b = (int(x1 + ux * end), int(y1 + uy * end))
+        if halo:
+            cv2.line(img, a, b, HALO_COLOR, thickness + 2, cv2.LINE_AA)
+        cv2.line(img, a, b, color, thickness, cv2.LINE_AA)
+        pos += dash + gap
+
+
+def _side_label(
+    img: np.ndarray, pt: dict, other: Optional[dict], text: str,
+    color: Tuple[int, int, int], scale: float, dy: int,
+) -> None:
+    """Put 'L'/'R' just outside the landmark, away from the opposite landmark."""
+    (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+    outward_right = other is None or pt["x"] >= other["x"]
+    x = int(pt["x"]) + 8 if outward_right else int(pt["x"]) - 8 - tw
+    _put_label(img, text, (x, int(pt["y"]) + dy), color, scale=scale)
+
+
+def _draw_pair_lr(
+    img: np.ndarray,
+    left_lm: Optional[dict],
+    right_lm: Optional[dict],
+    scale: float,
+    dy: int,
+) -> None:
+    """Draw L/R labels for a left/right landmark pair, hiding the far side
+    when the two overlap (e.g. side view where |x_L - x_R| < 18 px)."""
+    vis = lambda p: bool(p) and p.get("visibility", 1.0) > 0.35  # noqa: E731
+    if not vis(left_lm) and not vis(right_lm):
+        return
+    overlap = (
+        vis(left_lm)
+        and vis(right_lm)
+        and abs(left_lm["x"] - right_lm["x"]) < 18
+    )
+    if overlap:
+        # Only show the higher-visibility landmark
+        if left_lm.get("visibility", 0) >= right_lm.get("visibility", 0):
+            _side_label(img, left_lm, None, "L", (255, 0, 255), scale, dy)
+        else:
+            _side_label(img, right_lm, None, "R", (0, 255, 255), scale, dy)
+    else:
+        if vis(left_lm):
+            _side_label(img, left_lm, right_lm, "L", (255, 0, 255), scale, dy)
+        if vis(right_lm):
+            _side_label(img, right_lm, left_lm, "R", (0, 255, 255), scale, dy)
+
+
 def draw_pose_skeleton(
     frame_bgr: np.ndarray,
     landmarks: Optional[dict],
     highlight_points: Optional[Tuple[Tuple[float, float], ...]] = None,
 ) -> None:
-    """Draw anatomical skeleton & active joint vertices onto frame_bgr in-place."""
+    """Draw skeleton, dynamic trunk midline, plumb reference and L/R labels in-place."""
     if not landmarks:
         return
+
+    h, w = frame_bgr.shape[:2]
+    scale = max(w / 640.0, 0.75)
+    line_w = max(1, int(round(scale)))          # 1px @640, 2px @960 (was fixed 2px)
+    dot_r = max(2, int(round(3 * scale)))
+    font = 0.45 * scale
 
     for i, j in POSE_CONNECTIONS:
         p1 = landmarks.get(i)
@@ -119,70 +209,51 @@ def draw_pose_skeleton(
                 frame_bgr,
                 (int(p1["x"]), int(p1["y"])),
                 (int(p2["x"]), int(p2["y"])),
-                (80, 220, 100),
-                2,
+                SKELETON_COLOR,
+                line_w,
                 cv2.LINE_AA,
             )
 
     for idx in (0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30):
         pt = landmarks.get(idx)
         if pt and pt.get("visibility", 1.0) > 0.35:
-            cv2.circle(
-                frame_bgr,
-                (int(pt["x"]), int(pt["y"])),
-                4,
-                (255, 200, 0),
-                -1,
-                cv2.LINE_AA,
-            )
+            cv2.circle(frame_bgr, (int(pt["x"]), int(pt["y"])), dot_r, (255, 200, 0), -1, cv2.LINE_AA)
 
     if highlight_points and len(highlight_points) == 3:
         pts = [(int(px), int(py)) for px, py in highlight_points]
-        cv2.line(frame_bgr, pts[0], pts[1], (0, 165, 255), 3, cv2.LINE_AA)
-        cv2.line(frame_bgr, pts[1], pts[2], (0, 165, 255), 3, cv2.LINE_AA)
-        cv2.circle(frame_bgr, pts[1], 7, (0, 69, 255), -1, cv2.LINE_AA)
+        cv2.line(frame_bgr, pts[0], pts[1], (0, 165, 255), line_w + 1, cv2.LINE_AA)
+        cv2.line(frame_bgr, pts[1], pts[2], (0, 165, 255), line_w + 1, cv2.LINE_AA)
+        cv2.circle(frame_bgr, pts[1], dot_r + 3, (0, 69, 255), -1, cv2.LINE_AA)
 
-    # Dynamic vertical line: trunk midline (head to pelvis) with curvature
-    sh_l = landmarks.get(11)
-    sh_r = landmarks.get(12)
-    pv_l = landmarks.get(23)
-    pv_r = landmarks.get(24)
-    if sh_l and sh_r and pv_l and pv_r:
-        # Mid-shoulder and mid-pelvis
-        mid_sh = ((sh_l["x"] + sh_r["x"]) / 2, (sh_l["y"] + sh_r["y"]) / 2)
-        mid_pv = ((pv_l["x"] + pv_r["x"]) / 2, (pv_l["y"] + pv_r["y"]) / 2)
-        top_y = int(min(sh_l["y"], sh_r["y"], landmarks.get(0, {}).get("y", sh_l["y"])))
-        bot_y = int(max(pv_l["y"], pv_r["y"]))
-        
-        # Draw curved vertical line using Bezier
-        pts = []
-        for t in np.linspace(0, 1, 20):
-            x = int((1-t)**2 * mid_sh[0] + 2*(1-t)*t * ((mid_sh[0]+mid_pv[0])/2) + t**2 * mid_pv[0])
-            y = int(top_y + t * (bot_y - top_y))
-            pts.append((x, y))
-        for i in range(len(pts)-1):
-            cv2.line(frame_bgr, pts[i], pts[i+1], (0, 255, 0), 2, cv2.LINE_AA)
-        
-        # Static vertical reference line (straight, no curve)
-        static_x = int((mid_sh[0] + mid_pv[0]) / 2)
-        cv2.line(frame_bgr, (static_x, top_y), (static_x, bot_y), (255, 255, 255), 1, cv2.LINE_AA)
-        cv2.putText(frame_bgr, "Ref", (static_x + 5, top_y + 15),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.3, (255, 255, 255), 1, cv2.LINE_AA)
-        
-        # Labels: Kanan (right) and Kiri (left) with angle
-        sh_angle = abs(sh_r["y"] - sh_l["y"]) / abs(sh_r["x"] - sh_l["x"] + 1e-6) * 57.3  # approx deg
-        pv_angle = abs(pv_r["y"] - pv_l["y"]) / abs(pv_r["x"] - pv_l["x"] + 1e-6) * 57.3
-        
-        cv2.putText(frame_bgr, f"KANAN ({sh_angle:.1f}°)", (int(sh_r["x"]) - 40, int(sh_r["y"]) - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 255), 1, cv2.LINE_AA)
-        cv2.putText(frame_bgr, f"KIRI ({sh_angle:.1f}°)", (int(sh_l["x"]) - 30, int(sh_l["y"]) - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 0, 255), 1, cv2.LINE_AA)
-        
-        # Joint angle labels
-        cv2.putText(frame_bgr, f"PV L: {pv_l['visibility']*100:.0f}%", (int(pv_l["x"]) - 20, int(pv_l["y"]) + 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.3, (0, 255, 255), 1, cv2.LINE_AA)
-        cv2.putText(frame_bgr, f"PV R: {pv_r['visibility']*100:.0f}%", (int(pv_r["x"]) + 5, int(pv_r["y"]) + 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.3, (0, 255, 255), 1, cv2.LINE_AA)
+    trunk = compute_trunk_curve(landmarks)
+    if trunk:
+        px, py = trunk["pelvis"]
+        top_y = int(min(trunk["head"][1], trunk["neck"][1]))
+        plumb_top = max(0, top_y - 12)
+        plumb_bot = min(h - 1, int(py) + 12)
+
+        # 1) Dynamic trunk midline: bends with head / shoulder / pelvis positions.
+        curve = np.array(trunk["curve"], dtype=np.int32).reshape(-1, 1, 2)
+        cv2.polylines(frame_bgr, [curve], False, HALO_COLOR, line_w + 2, cv2.LINE_AA)
+        cv2.polylines(frame_bgr, [curve], False, TRUNK_COLOR, line_w + 1, cv2.LINE_AA)
+        _put_label(
+            frame_bgr, f"Trunk {trunk['lean_deg']:+.1f}deg",
+            (int(trunk["head"][0]) + 10, max(top_y - 8, 14)), TRUNK_COLOR, scale=font,
+        )
+
+        # 2) Gravity reference drawn ON TOP of the curve (a straight body would otherwise hide it):
+        #    truly vertical, anchored at the pelvis, dashed + dark halo => visible on any background.
+        _draw_dashed_line(
+            frame_bgr, (int(px), plumb_bot), (int(px), plumb_top),
+            PLUMB_COLOR, thickness=max(1, line_w), halo=True,
+        )
+        cv2.circle(frame_bgr, (int(px), int(py)), dot_r + 1, HALO_COLOR, -1, cv2.LINE_AA)
+        cv2.circle(frame_bgr, (int(px), int(py)), max(2, dot_r - 1), PLUMB_COLOR, -1, cv2.LINE_AA)
+        _put_label(frame_bgr, "Ref", (int(px) + 6, plumb_bot), PLUMB_COLOR, scale=font * 0.85)
+
+    # L/R = the SUBJECT's left/right (MediaPipe anatomical landmarks 11/23 = left, 12/24 = right)
+    _draw_pair_lr(frame_bgr, landmarks.get(11), landmarks.get(12), font * 1.25, -10)
+    _draw_pair_lr(frame_bgr, landmarks.get(23), landmarks.get(24), font, 18)
 
 
 def draw_hud_overlay(frame_bgr: np.ndarray, text: str, detected: bool = True) -> None:
@@ -193,9 +264,10 @@ def draw_hud_overlay(frame_bgr: np.ndarray, text: str, detected: bool = True) ->
     cv2.rectangle(overlay, (0, 0), (w, bar_h), (20, 24, 28), -1)
     cv2.addWeighted(overlay, 0.65, frame_bgr, 0.35, 0, frame_bgr)
     color = (80, 255, 120) if detected else (80, 200, 255)
+    safe_text = text.replace("°", "deg")
     cv2.putText(
         frame_bgr,
-        text,
+        safe_text,
         (12, 29),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.65,
@@ -370,7 +442,17 @@ def _run_media_analysis(
                 raise ValueError("File bukan gambar atau video yang valid.")
             rep = get_posture_analyzer().analyze_image(img)
             data = asdict(rep)
-            data.pop("raw_landmarks", None)
+            # Keep annotated preview so the user sees posture overlay even on upload
+            vis_img = resize_frame(img, max_width=640)
+            scale_xy = vis_img.shape[1] / float(img.shape[1])
+            scaled_lm = {
+                k: {**v, "x": v["x"] * scale_xy, "y": v["y"] * scale_xy}
+                for k, v in (data.pop("raw_landmarks", None) or {}).items()
+            }
+            draw_pose_skeleton(vis_img, scaled_lm)
+            ok_jpg, buf_jpg = cv2.imencode(".jpg", vis_img)
+            if ok_jpg:
+                result["preview_jpeg"] = buf_jpg.tobytes()
             result["data"] = data
         elif duration < 15.0:
             result["type"] = "movement"
@@ -405,6 +487,66 @@ def detect_and_analyze(
     if file_hash:
         return analyze_media_cached(file_hash, local_path, joint=joint, pixel_scale=pixel_scale)
     return _run_media_analysis(local_path, joint=joint, pixel_scale=pixel_scale)
+
+
+def analysis_to_csv(
+    analysis_type: str,
+    data: Optional[Dict[str, Any]],
+    history: Optional[List[dict]] = None,
+) -> str:
+    """Serialize posture, movement, or gait analysis results into tabular CSV text."""
+    mode_key = (analysis_type or "analysis").strip().lower()
+    payload = dict(data or {})
+    recs_raw = payload.get("recommendations") or []
+    if isinstance(recs_raw, (list, tuple)):
+        recs_str = "; ".join(str(r) for r in recs_raw)
+    else:
+        recs_str = str(recs_raw)
+
+    scalar_summary = {
+        k: v
+        for k, v in payload.items()
+        if k not in {"raw_landmarks", "landmarks", "joint_angles", "recommendations"}
+        and not isinstance(v, (dict, list, tuple))
+    }
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+
+    if history:
+        clean_rows = [
+            {k: v for k, v in row.items() if k not in {"landmarks", "raw_landmarks"}}
+            for row in history
+        ]
+        hist_keys: List[str] = []
+        for row in clean_rows:
+            for k in row:
+                if k not in hist_keys:
+                    hist_keys.append(k)
+        extra_keys = [k for k in scalar_summary if k not in hist_keys]
+        writer.writerow(["analysis_type"] + hist_keys + extra_keys + ["recommendations"])
+        for row in clean_rows:
+            writer.writerow(
+                [mode_key]
+                + [row.get(k, "") for k in hist_keys]
+                + [scalar_summary.get(k, "") for k in extra_keys]
+                + [recs_str]
+            )
+    elif mode_key == "movement" and isinstance(payload.get("joint_angles"), list) and payload["joint_angles"]:
+        summary_keys = list(scalar_summary.keys())
+        writer.writerow(["analysis_type", "sample_idx", "angle_deg"] + summary_keys + ["recommendations"])
+        for idx, angle in enumerate(payload["joint_angles"]):
+            writer.writerow(
+                [mode_key, idx, angle]
+                + [scalar_summary[k] for k in summary_keys]
+                + [recs_str]
+            )
+    else:
+        summary_keys = list(scalar_summary.keys())
+        writer.writerow(["analysis_type"] + summary_keys + ["recommendations"])
+        writer.writerow([mode_key] + [scalar_summary[k] for k in summary_keys] + [recs_str])
+
+    return buf.getvalue()
 
 
 @st.cache_data(ttl=900, max_entries=32, show_spinner=False)
@@ -481,9 +623,10 @@ def process_webcam_step(
                     history.append(entry)
                     summary = asdict(rep)
                     landmarks = summary.pop("raw_landmarks", None)
+                    short_align = rep.spinal_alignment.split("(")[0].strip()
                     hud = (
                         f"Posture | Shld:{rep.shoulder_tilt_deg}deg "
-                        f"Head:{rep.head_tilt_deg}deg Spine:{rep.spinal_alignment}"
+                        f"Head:{rep.head_tilt_deg}deg Spine:{short_align}"
                     )
                     state = {
                         "mode": "Posture",
@@ -527,8 +670,9 @@ def process_webcam_step(
                     summary["current_angle"] = obs["angle"]
                     summary["joint"] = joint
                     summary["side"] = obs["side"]
+                    side_tag = "L" if obs["side"] == "left" else "R"
                     hud = (
-                        f"{joint.capitalize()} ({obs['side']}) | Angle:{obs['angle']:.1f}deg "
+                        f"{joint.capitalize()} ({side_tag}) | Angle:{obs['angle']:.1f}deg "
                         f"ROM:{mov_rep.range_of_motion:.1f}deg Reps:{mov_rep.rep_count}"
                     )
                     state = {
@@ -656,13 +800,72 @@ def render_live_status(placeholder: Any, mode: str, state: dict, frame_count: in
         st.caption(f"Frames diproses: {frame_count}")
 
 
-def open_webcam(camera_idx: int = 0) -> cv2.VideoCapture:
-    cap = cv2.VideoCapture(camera_idx)
+ALLOWED_STREAM_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://")
+CamSource = Union[int, str]
+
+
+def validate_stream_url(url: str) -> Optional[str]:
+    """Return a cleaned network-camera URL, or None. Blocks file:/ and other ffmpeg protocols."""
+    url = (url or "").strip()
+    if url.lower().startswith(ALLOWED_STREAM_SCHEMES) and len(url) > 10:
+        return url
+    return None
+
+
+def rotate_frame(frame_bgr: np.ndarray, degrees: int = 0) -> np.ndarray:
+    """Rotate for portrait/landscape-locked phone streams (0/90/180/270 clockwise)."""
+    code = {
+        90: cv2.ROTATE_90_CLOCKWISE,
+        180: cv2.ROTATE_180,
+        270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+    }.get(int(degrees) % 360)
+    return cv2.rotate(frame_bgr, code) if code is not None else frame_bgr
+
+
+def open_webcam(
+    source: CamSource = 0, width: int = 1280, height: int = 720
+) -> cv2.VideoCapture:
+    """Open a local device index (built-in cam, iPhone Continuity Camera) or a network URL."""
+    if isinstance(source, str):
+        cap = cv2.VideoCapture(
+            source,
+            cv2.CAP_FFMPEG,
+            [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+                cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000,
+            ],
+        )
+    elif sys.platform == "darwin":
+        cap = cv2.VideoCapture(int(source), cv2.CAP_AVFOUNDATION)  # Continuity Camera shows up here
+    else:
+        cap = cv2.VideoCapture(int(source))
     if cap.isOpened():
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        if not isinstance(source, str):  # network streams dictate their own resolution
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     return cap
+
+
+def probe_cameras(max_index: int = 5) -> List[dict]:
+    """Find working local cameras (incl. a nearby iPhone via Continuity Camera) with a thumbnail."""
+    found: List[dict] = []
+    for idx in range(max_index):
+        cap = open_webcam(idx)
+        try:
+            if not cap.isOpened():
+                continue
+            ok, frame = False, None
+            for _ in range(5):  # first frames are often black while exposure settles
+                ok, frame = cap.read()
+                if ok and frame is not None and frame.mean() > 3:
+                    break
+            if ok and frame is not None:
+                fh, fw = frame.shape[:2]
+                found.append({"index": idx, "size": f"{fw}x{fh}", "thumb": resize_frame(frame, 240)})
+        finally:
+            cap.release()
+    return found
 
 
 def _init_session_state() -> None:
@@ -726,7 +929,30 @@ def render_dashboard() -> None:
     # Sidebar performance & camera controls
     with st.sidebar:
         st.header("⚙️ Performa & Pengaturan")
-        camera_idx = st.selectbox("Kamera (Device Index)", [0, 1, 2], index=0)
+        cam_kind = st.radio(
+            "Sumber kamera",
+            ["Kamera lokal / iPhone (Continuity)", "iPhone via Stream URL"],
+            help="Lihat docs/IPHONE_CAMERA_GUIDE.md untuk panduan setup iPhone.",
+        )
+        camera_source: Optional[CamSource] = 0
+        if cam_kind.startswith("Kamera lokal"):
+            camera_source = st.selectbox("Kamera (Device Index)", [0, 1, 2, 3, 4], index=0)
+            if st.button("🔍 Scan kamera (termasuk iPhone)"):
+                with st.spinner("Memindai kamera..."):
+                    st.session_state.cam_scan = probe_cameras()
+            for cam in st.session_state.get("cam_scan", []):
+                st.image(cam["thumb"], channels="BGR", caption=f"Index {cam['index']} · {cam['size']}")
+            if "cam_scan" in st.session_state and not st.session_state.cam_scan:
+                st.warning("Tidak ada kamera terdeteksi. Cek izin Camera untuk Terminal.")
+        else:
+            stream_url_raw = st.text_input(
+                "Stream URL",
+                placeholder="rtsp://192.168.1.20:8554/live  atau  http://192.168.1.20:8080/video",
+            )
+            camera_source = validate_stream_url(stream_url_raw)
+            if stream_url_raw and camera_source is None:
+                st.error("URL harus diawali rtsp://, http://, atau https://")
+        frame_rotation = st.selectbox("Rotasi frame (°)", [0, 90, 180, 270], index=0)
         target_fps = st.slider("Target Stream FPS (Throttling)", 5, 30, 15)
         infer_interval_ms = st.slider("Interval Inferensi MediaPipe (ms)", 80, 500, 150, step=10)
         stream_width = st.select_slider("Resolusi Stream (lebar px)", options=[480, 640, 960], value=640)
@@ -760,11 +986,12 @@ def render_dashboard() -> None:
             st.session_state.wc_last_state = None
 
         if wc_mode == "Movement":
-            joints = ["knee", "hip", "elbow", "shoulder"]
+            joints = list(MovementAnalyzer.JOINT_MAP.keys())
+            default_idx = joints.index(st.session_state.wc_joint) if st.session_state.wc_joint in joints else 0
             st.session_state.wc_joint = st.selectbox(
                 "Pilih Joint",
                 joints,
-                index=joints.index(st.session_state.wc_joint),
+                index=default_idx,
             )
             st.caption("Posisikan sendi terlihat jelas dari samping atau depan.")
         elif wc_mode == "Gait":
@@ -793,6 +1020,7 @@ def render_dashboard() -> None:
                 arr = np.frombuffer(snap.getvalue(), dtype=np.uint8)
                 frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                 if frame is not None:
+                    frame = rotate_frame(frame, frame_rotation)
                     analyzer = get_analyzer_for_mode(wc_mode)
                     vis_frame, st.session_state.wc_results, state = process_webcam_step(
                         frame,
@@ -825,11 +1053,11 @@ def render_dashboard() -> None:
 
             if st.session_state.wc_running:
                 mode = st.session_state.wc_mode
-                cap = open_webcam(camera_idx)
+                cap = open_webcam(camera_source) if camera_source is not None else cv2.VideoCapture()
                 if not cap.isOpened():
                     st.error(
-                        "Webcam tidak dapat dibuka. Cek System Settings → Privacy & Security → Camera, "
-                        "atau aktifkan opsi 'Browser Snapshot Camera' di atas."
+                        "Webcam tidak dapat dibuka (kamera lokal / iPhone). Cek System Settings → Privacy & Security → Camera, "
+                        "pastikan iPhone/stream URL aktif, atau pakai 'Browser Snapshot Camera' di atas."
                     )
                     st.session_state.wc_running = False
                 else:
@@ -842,6 +1070,7 @@ def render_dashboard() -> None:
                     img_ph = st.empty()
                     status_ph = st.empty()
                     fc = 0
+                    empty_reads = 0
                     max_frames = int(st.session_state.get("wc_max_frames", 0))
 
                     try:
@@ -849,9 +1078,16 @@ def render_dashboard() -> None:
                             loop_start = time.perf_counter()
                             ret, frame = cap.read()
                             if not ret or frame is None:
+                                # Allow brief warmup while Continuity Camera / RTSP stream initializes
+                                if fc == 0 and empty_reads < 8:
+                                    empty_reads += 1
+                                    time.sleep(0.05)
+                                    continue
                                 st.session_state.wc_running = False
                                 break
+                            empty_reads = 0
                             fc += 1
+                            frame = rotate_frame(frame, frame_rotation)
 
                             now_mono = time.monotonic()
                             do_infer = throttler.should_infer(now_mono)
@@ -897,6 +1133,20 @@ def render_dashboard() -> None:
                 for rec in summary["recommendations"]:
                     st.write(f"• {rec}")
 
+            wc_type = st.session_state.wc_mode.lower()
+            wc_csv = analysis_to_csv(
+                wc_type,
+                summary or {},
+                history=st.session_state.wc_results,
+            )
+            st.download_button(
+                "📊 Download CSV",
+                data=wc_csv,
+                file_name=f"webcam_{wc_type}.csv",
+                mime="text/csv",
+                key="wc_csv_dl_btn",
+            )
+
             if st.button("🗑️ Clear Results"):
                 st.session_state.wc_results = []
                 st.session_state.wc_last_state = None
@@ -917,7 +1167,7 @@ def render_dashboard() -> None:
             with col_j:
                 upload_joint = st.selectbox(
                     "Joint (untuk video Movement < 15s)",
-                    ["knee", "hip", "elbow", "shoulder"],
+                    list(MovementAnalyzer.JOINT_MAP.keys()),
                     index=0,
                 )
             with col_s:
@@ -984,6 +1234,8 @@ def render_dashboard() -> None:
                 }
                 st.subheader(f"Deteksi: {type_label.get(res['type'], res['type'])}")
                 st.caption(f"Durasi: {res['duration']:.1f}s → otomatis {res['type']}")
+                if res.get("preview_jpeg"):
+                    st.image(res["preview_jpeg"], caption="Visualisasi Postur & Plumb Line", width="stretch")
                 d = res["data"]
                 display_data = {k: v for k, v in d.items() if k != "joint_angles"}
                 st.json(display_data, expanded=False)
@@ -992,6 +1244,16 @@ def render_dashboard() -> None:
                 st.markdown("**Rekomendasi:**")
                 for r in d.get("recommendations", []):
                     st.write(f"• {r}")
+
+                csv_data = analysis_to_csv(res["type"], d)
+                base_name = os.path.splitext(os.path.basename(active["filename"]))[0] or "analysis"
+                st.download_button(
+                    "📊 Download CSV",
+                    data=csv_data,
+                    file_name=f"{base_name}_{res['type']}.csv",
+                    mime="text/csv",
+                    key="upload_csv_dl_btn",
+                )
 
                 render_ai_report_section(
                     res["type"],

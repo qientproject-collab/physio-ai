@@ -1,12 +1,16 @@
 """Unit tests for core biomechanical analyzers and report generator."""
 
+import csv
 import math
+import os
+import tempfile
 import unittest
 from dataclasses import dataclass
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+import analyzer as core_analyzer
 from src.analysis.gait import GaitAnalyzer
 from src.analysis.movement import MovementAnalyzer
 from src.analysis.posture import PostureAnalyzer
@@ -100,6 +104,46 @@ class TestMovementAnalyzer(unittest.TestCase):
         self.assertEqual(MovementAnalyzer.JOINT_MAP["hip"], (11, 23, 25))
         self.assertEqual(MovementAnalyzer.JOINT_MAP["elbow"], (11, 13, 15))
         self.assertEqual(MovementAnalyzer.JOINT_MAP["shoulder"], (23, 11, 13))
+
+    def test_10_and_25_keypoint_joint_expansion(self):
+        expected_10_new = {
+            "ankle": (25, 27, 31),
+            "heel": (27, 29, 31),
+            "midfoot": (29, 27, 31),
+            "knee_lateral": (23, 25, 27),
+            "knee_medial": (24, 25, 27),
+        }
+        for name, triplet in expected_10_new.items():
+            self.assertIn(name, MovementAnalyzer.JOINT_MAP)
+            self.assertEqual(MovementAnalyzer.JOINT_MAP[name], triplet)
+
+        expected_25 = [
+            "shoulder_flex", "elbow_flex", "hip_flex", "knee_flex", "ankle_flex",
+            "ankle", "heel", "midfoot", "knee_lateral", "knee_medial",
+            "shoulder_abduction", "elbow_extension", "hip_extension", "knee_extension", "ankle_plantarflexion",
+            "scapular_retraction", "cervical_flexion", "cervical_extension", "thoracic_flexion", "thoracic_extension",
+            "lumbar_flexion", "lumbar_extension", "sacral_nutation", "iliac_crepe", "pubic_symphysis",
+        ]
+        self.assertEqual(len(expected_25), 25)
+        self.assertEqual(len(MovementAnalyzer.JOINTS_10), 10)
+        self.assertEqual(len(MovementAnalyzer.JOINTS_25), 25)
+
+        pose = make_neutral_pose()
+        for joint_name in expected_25:
+            self.assertIn(joint_name, MovementAnalyzer.JOINT_MAP)
+            self.assertIn(joint_name, MovementAnalyzer.JOINT_SIDES)
+            left_t, right_t = MovementAnalyzer.JOINT_SIDES[joint_name]
+            for triplet in (left_t, right_t):
+                self.assertEqual(len(triplet), 3)
+                self.assertEqual(len(set(triplet)), 3, f"Duplicate indices in {joint_name}: {triplet}")
+                self.assertTrue(all(0 <= idx < 33 for idx in triplet))
+
+            selected, side = self.analyzer._select_joint_triplet(pose, joint_name)
+            self.assertIn(side, ("left", "right"))
+            self.assertEqual(len(selected), 3)
+            rep = self.analyzer.summarize_angles([110.0, 145.0, 115.0], joint=joint_name, sample_fps=5.0)
+            self.assertGreater(rep.range_of_motion, 0.0)
+            self.assertGreaterEqual(len(rep.recommendations), 1)
 
     def test_single_sample_does_not_crash(self):
         rep = self.analyzer.summarize_angles([145.0], joint="knee", sample_fps=5.0)
@@ -218,6 +262,79 @@ class TestReportGenerator(unittest.TestCase):
                 ["Latihan chin tuck."],
             )
         self.assertIn("REPORT POSTURE — Siti", txt)
+
+
+class TestCoreAnalyzer3D(unittest.TestCase):
+    def test_angle_deg_3d_and_2d_compatibility(self):
+        # 90-degree bend purely in X-Z plane
+        self.assertAlmostEqual(
+            core_analyzer._angle_deg((1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+            90.0,
+            places=4,
+        )
+        # 2D fallback compatibility
+        self.assertAlmostEqual(
+            core_analyzer._angle_deg((0.0, 1.0), (0.0, 0.0), (1.0, 0.0)),
+            90.0,
+            places=4,
+        )
+
+    def test_build_frame_entry_3d_all_33_landmarks_and_depth(self):
+        pose = make_neutral_pose()
+        pose[25].z = -0.25  # bend left knee toward camera in depth
+        pose[0].z = -0.12
+        entry = core_analyzer._build_frame_entry(0, pose, w=640, h=480)
+
+        self.assertTrue(entry["pose_found"])
+        self.assertEqual(len(entry["pts"]), 33)
+        self.assertEqual(len(entry["depth"]), 33)
+        for name, coords in entry["pts"].items():
+            self.assertEqual(len(coords), 3, f"Expected 3D tuple for {name}")
+            self.assertIn(name, entry["depth"])
+
+        self.assertAlmostEqual(entry["depth"]["l_knee"], -0.25, places=5)
+        self.assertAlmostEqual(entry["depth"]["nose"], -0.12, places=5)
+        self.assertAlmostEqual(entry["pts"]["l_knee"][2], -0.25 * 640, places=3)
+        # Knee flexion in Z must register significant 3D flexion (> 30 deg), unlike 2D projection (0 deg)
+        self.assertGreater(entry["angles"]["l_knee_flex"], 30.0)
+
+    def test_analyze_video_exports_depth_and_summary(self):
+        pose = make_neutral_pose()
+        pose[25].z = -0.15
+        fake_res = MagicMock()
+        fake_res.pose_landmarks = [pose]
+
+        fake_lm = MagicMock()
+        fake_lm.detect_for_video.return_value = fake_res
+
+        fake_cap = MagicMock()
+        fake_cap.isOpened.return_value = True
+        fake_cap.read.side_effect = [
+            (True, np.zeros((480, 640, 3), dtype=np.uint8)),
+            (True, np.zeros((480, 640, 3), dtype=np.uint8)),
+            (False, None),
+        ]
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("cv2.VideoCapture", return_value=fake_cap),
+            patch(
+                "mediapipe.tasks.python.vision.pose_landmarker.PoseLandmarker.create_from_options",
+                return_value=fake_lm,
+            ),
+        ):
+            vid_path = os.path.join(tmpdir, "sample3d.mp4")
+            report = core_analyzer.analyze_video(vid_path, out_dir=tmpdir)
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["pose_frames"], 2)
+            self.assertIn("depth_avg", report)
+            self.assertAlmostEqual(report["depth_avg"]["l_knee"], -0.15, places=4)
+
+            with open(report["csv_path"], newline="") as fp:
+                rows = list(csv.DictReader(fp))
+            self.assertEqual(len(rows), 2)
+            self.assertIn("depth.l_knee", rows[0])
+            self.assertAlmostEqual(float(rows[0]["depth.l_knee"]), -0.15, places=4)
 
 
 if __name__ == "__main__":

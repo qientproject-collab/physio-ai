@@ -1,5 +1,7 @@
 """Unit and Streamlit AppTest integration tests for src/dashboard.py."""
 
+import csv
+import io
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -174,6 +176,62 @@ class TestDashboardHelpers(unittest.TestCase):
         self.assertTrue(g_state["detected"])
         self.assertEqual(g_state["summary"]["stride_length_cm"], 110.0)
 
+    def test_analysis_to_csv_posture_movement_gait_and_history(self):
+        # 1) Posture summary CSV
+        p_csv = dashboard.analysis_to_csv(
+            "posture",
+            {
+                "shoulder_tilt_deg": 1.5,
+                "head_tilt_deg": 2.0,
+                "pelvic_tilt_deg": 0.8,
+                "spinal_alignment": "neutral",
+                "recommendations": ["Maintain posture.", "Chin tucks."],
+            },
+        )
+        p_rows = list(csv.DictReader(io.StringIO(p_csv)))
+        self.assertEqual(len(p_rows), 1)
+        self.assertEqual(p_rows[0]["analysis_type"], "posture")
+        self.assertEqual(float(p_rows[0]["shoulder_tilt_deg"]), 1.5)
+        self.assertIn("Maintain posture.; Chin tucks.", p_rows[0]["recommendations"])
+
+        # 2) Movement time-series CSV
+        m_csv = dashboard.analysis_to_csv(
+            "movement",
+            {
+                "joint_angles": [90.0, 120.5, 150.0],
+                "rep_count": 1,
+                "peak_velocity": 95.0,
+                "range_of_motion": 60.0,
+                "peak_angle": 150.0,
+                "min_angle": 90.0,
+                "recommendations": ["ROM normal."],
+            },
+        )
+        m_rows = list(csv.DictReader(io.StringIO(m_csv)))
+        self.assertEqual(len(m_rows), 3)
+        self.assertEqual(float(m_rows[1]["angle_deg"]), 120.5)
+        self.assertEqual(int(m_rows[0]["rep_count"]), 1)
+
+        # 3) Gait summary CSV + Live history CSV
+        g_csv = dashboard.analysis_to_csv(
+            "gait",
+            {
+                "stride_length_cm": 115.0,
+                "cadence_steps_per_min": 108.0,
+                "velocity_cm_per_s": 103.5,
+                "recommendations": ["Gait normal."],
+            },
+            history=[
+                {"time_s": 0.5, "stride_est_cm": 112.0, "landmarks": {0: {"x": 1}}},
+                {"time_s": 1.0, "stride_est_cm": 118.0, "landmarks": {0: {"x": 2}}},
+            ],
+        )
+        g_rows = list(csv.DictReader(io.StringIO(g_csv)))
+        self.assertEqual(len(g_rows), 2)
+        self.assertNotIn("landmarks", g_rows[0])
+        self.assertEqual(float(g_rows[1]["stride_est_cm"]), 118.0)
+        self.assertEqual(float(g_rows[0]["cadence_steps_per_min"]), 108.0)
+
 
 class TestDashboardStreamlitApp(unittest.TestCase):
     """Headless Streamlit AppTest verifying Webcam Live (Posture/Movement/Gait) runs error-free."""
@@ -243,8 +301,11 @@ class TestDashboardStreamlitApp(unittest.TestCase):
             self.assertEqual(len(at.exception), 0)
             self.assertTrue(any("REPORT POSTURE" in ta.value for ta in at.text_area))
 
-            # 2) Movement Live Mode (with joint change to elbow)
+            # 2) Movement Live Mode (with joint change to elbow and new 25-keypoint joint)
             at.radio[1].set_value("Movement").run()
+            self.assertEqual(len(at.exception), 0)
+            joint_sb = [sb for sb in at.selectbox if "Joint" in sb.label][0]
+            joint_sb.set_value("cervical_flexion").run()
             self.assertEqual(len(at.exception), 0)
             joint_sb = [sb for sb in at.selectbox if "Joint" in sb.label][0]
             joint_sb.set_value("elbow").run()
@@ -252,6 +313,7 @@ class TestDashboardStreamlitApp(unittest.TestCase):
             start_btn.click().run()
             self.assertEqual(len(at.exception), 0)
             self.assertGreaterEqual(len(at.session_state["wc_results"]), 1)
+            self.assertTrue(any("Download CSV" in b.label for b in at.get("download_button")))
 
             # 3) Gait Live Mode (with custom pixel scale)
             at.radio[1].set_value("Gait").run()
@@ -298,6 +360,66 @@ class TestDashboardStreamlitApp(unittest.TestCase):
             self.assertEqual(r1, fake_res)
             self.assertEqual(r2, fake_res)
             self.assertEqual(mock_run.call_count, 1)
+
+    def test_upload_gdrive_csv_download_button_rendered(self):
+        at = AppTest.from_file(DASHBOARD_PATH, default_timeout=20)
+        at.run()
+        self.assertEqual(len(at.exception), 0)
+
+        for rtype, sample_data in (
+            (
+                "posture",
+                {
+                    "shoulder_tilt_deg": 1.2,
+                    "head_tilt_deg": 1.5,
+                    "pelvic_tilt_deg": 0.6,
+                    "spinal_alignment": "neutral",
+                    "recommendations": ["Posture normal."],
+                },
+            ),
+            (
+                "movement",
+                {
+                    "joint_angles": [100.0, 130.0, 105.0],
+                    "rep_count": 1,
+                    "peak_velocity": 80.0,
+                    "range_of_motion": 30.0,
+                    "peak_angle": 130.0,
+                    "min_angle": 100.0,
+                    "recommendations": ["ROM normal."],
+                },
+            ),
+            (
+                "gait",
+                {
+                    "stride_length_cm": 118.0,
+                    "cadence_steps_per_min": 110.0,
+                    "velocity_cm_per_s": 108.2,
+                    "stance_ratio": 0.61,
+                    "step_symmetry": 0.96,
+                    "knee_flexion_deg": 57.0,
+                    "hip_flexion_deg": 30.0,
+                    "recommendations": ["Gait normal."],
+                },
+            ),
+        ):
+            at.session_state["last_analysis"] = {
+                "cache_key": f"test:{rtype}",
+                "filename": f"sample_{rtype}.mp4",
+                "result": {
+                    "type": rtype,
+                    "duration": 10.0,
+                    "data": sample_data,
+                    "error": None,
+                },
+            }
+            at.run()
+            self.assertEqual(len(at.exception), 0)
+            dl_btns = at.get("download_button")
+            self.assertTrue(
+                any("Download CSV" in b.label for b in dl_btns),
+                f"CSV download button missing for {rtype}",
+            )
 
 
 if __name__ == "__main__":

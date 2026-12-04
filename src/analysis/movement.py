@@ -42,19 +42,107 @@ class MovementReport:
 
 
 class MovementAnalyzer:
-    # Anatomical 3-point joints: (proximal, vertex, distal)
-    JOINT_MAP: Dict[str, Tuple[int, int, int]] = {
-        "knee": (23, 25, 27),      # hip - knee - ankle
-        "hip": (11, 23, 25),       # shoulder - hip - knee
-        "elbow": (11, 13, 15),     # shoulder - elbow - wrist
-        "shoulder": (23, 11, 13),  # hip - shoulder - elbow
+    # Anatomical 3-point joints: (proximal, vertex, distal) using MediaPipe Pose indices (0..32)
+    JOINT_SIDES: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = {
+        # Legacy base joints (preserved for backward compatibility)
+        "knee": ((23, 25, 27), (24, 26, 28)),                  # hip - knee - ankle
+        "hip": ((11, 23, 25), (12, 24, 26)),                   # shoulder - hip - knee
+        "elbow": ((11, 13, 15), (12, 14, 16)),                 # shoulder - elbow - wrist
+        "shoulder": ((23, 11, 13), (24, 12, 14)),              # hip - shoulder - elbow
+        # 10-keypoint expansion (foot, ankle, and frontal knee chains)
+        "ankle": ((25, 27, 31), (26, 28, 32)),                 # knee - ankle - toe
+        "heel": ((27, 29, 31), (28, 30, 32)),                  # ankle - heel - toe
+        "midfoot": ((29, 27, 31), (30, 28, 32)),               # heel - ankle - toe
+        "knee_lateral": ((23, 25, 27), (24, 26, 28)),          # ipsilateral hip - knee - ankle
+        "knee_medial": ((24, 25, 27), (23, 26, 28)),           # contralateral hip - knee - ankle
+        # 25-keypoint clinical joint set (5 flexion + 5 appendicular + 5 cervicothoracic + 5 lumbopelvic)
+        "shoulder_flex": ((23, 11, 13), (24, 12, 14)),         # hip - shoulder - elbow
+        "elbow_flex": ((11, 13, 15), (12, 14, 16)),            # shoulder - elbow - wrist
+        "hip_flex": ((11, 23, 25), (12, 24, 26)),              # shoulder - hip - knee
+        "knee_flex": ((23, 25, 27), (24, 26, 28)),             # hip - knee - ankle
+        "ankle_flex": ((25, 27, 31), (26, 28, 32)),            # knee - ankle - toe
+        "shoulder_abduction": ((23, 11, 15), (24, 12, 16)),    # hip - shoulder - wrist
+        "elbow_extension": ((11, 13, 15), (12, 14, 16)),       # shoulder - elbow - wrist
+        "hip_extension": ((11, 23, 25), (12, 24, 26)),         # shoulder - hip - knee
+        "knee_extension": ((23, 25, 27), (24, 26, 28)),        # hip - knee - ankle
+        "ankle_plantarflexion": ((25, 27, 29), (26, 28, 30)),  # knee - ankle - heel
+        "scapular_retraction": ((12, 11, 13), (11, 12, 14)),   # contralateral shoulder - shoulder - elbow
+        "cervical_flexion": ((0, 7, 11), (0, 8, 12)),          # nose - ear - shoulder
+        "cervical_extension": ((9, 7, 11), (10, 8, 12)),       # mouth - ear - shoulder
+        "thoracic_flexion": ((7, 11, 23), (8, 12, 24)),        # ear - shoulder - hip
+        "thoracic_extension": ((0, 11, 23), (0, 12, 24)),      # nose - shoulder - hip
+        "lumbar_flexion": ((11, 23, 25), (12, 24, 26)),        # shoulder - hip - knee
+        "lumbar_extension": ((11, 23, 27), (12, 24, 28)),      # shoulder - hip - ankle
+        "sacral_nutation": ((12, 23, 25), (11, 24, 26)),       # contralateral shoulder - hip - knee
+        "iliac_crepe": ((11, 23, 24), (12, 24, 23)),           # shoulder - ipsilateral hip - contralateral hip
+        "pubic_symphysis": ((25, 23, 24), (26, 24, 23)),       # knee - ipsilateral hip - contralateral hip
     }
 
-    JOINT_SIDES: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = {
-        "knee": ((23, 25, 27), (24, 26, 28)),
-        "hip": ((11, 23, 25), (12, 24, 26)),
-        "elbow": ((11, 13, 15), (12, 14, 16)),
-        "shoulder": ((23, 11, 13), (24, 12, 14)),
+    JOINT_MAP: Dict[str, Tuple[int, int, int]] = {
+        name: sides[0] for name, sides in JOINT_SIDES.items()
+    }
+
+    JOINTS_10: Tuple[str, ...] = (
+        "shoulder_flex",
+        "elbow_flex",
+        "hip_flex",
+        "knee_flex",
+        "ankle_flex",
+        "ankle",
+        "heel",
+        "midfoot",
+        "knee_lateral",
+        "knee_medial",
+    )
+
+    JOINTS_25: Tuple[str, ...] = JOINTS_10 + (
+        "shoulder_abduction",
+        "elbow_extension",
+        "hip_extension",
+        "knee_extension",
+        "ankle_plantarflexion",
+        "scapular_retraction",
+        "cervical_flexion",
+        "cervical_extension",
+        "thoracic_flexion",
+        "thoracic_extension",
+        "lumbar_flexion",
+        "lumbar_extension",
+        "sacral_nutation",
+        "iliac_crepe",
+        "pubic_symphysis",
+    )
+
+    JOINT_NORMS: Dict[str, Tuple[int, int]] = {
+        "knee": (20, 135),
+        "hip": (15, 125),
+        "elbow": (20, 150),
+        "shoulder": (20, 180),
+        "ankle": (10, 30),
+        "heel": (10, 45),
+        "midfoot": (10, 40),
+        "knee_lateral": (5, 30),
+        "knee_medial": (5, 30),
+        "shoulder_flex": (20, 180),
+        "elbow_flex": (20, 150),
+        "hip_flex": (15, 125),
+        "knee_flex": (20, 135),
+        "ankle_flex": (10, 30),
+        "shoulder_abduction": (20, 180),
+        "elbow_extension": (20, 150),
+        "hip_extension": (10, 30),
+        "knee_extension": (20, 140),
+        "ankle_plantarflexion": (10, 50),
+        "scapular_retraction": (10, 45),
+        "cervical_flexion": (10, 50),
+        "cervical_extension": (10, 60),
+        "thoracic_flexion": (10, 45),
+        "thoracic_extension": (5, 25),
+        "lumbar_flexion": (15, 60),
+        "lumbar_extension": (10, 25),
+        "sacral_nutation": (2, 15),
+        "iliac_crepe": (5, 25),
+        "pubic_symphysis": (5, 30),
     }
 
     MODEL_PATH = DEFAULT_MODEL_PATH
@@ -125,6 +213,7 @@ class MovementAnalyzer:
             i: {
                 "x": float(pt.x * w),
                 "y": float(pt.y * h),
+                "z": float(getattr(pt, "z", 0.0)),
                 "visibility": float(getattr(pt, "visibility", 1.0)),
             }
             for i, pt in enumerate(lmk)
@@ -224,8 +313,7 @@ class MovementAnalyzer:
         return reps
 
     def _recommendations(self, joint: str, rom: float, reps: int) -> List[str]:
-        norms = {"knee": (20, 135), "hip": (15, 125), "elbow": (20, 150), "shoulder": (20, 180)}
-        min_n, max_n = norms.get(joint, (15, 150))
+        min_n, max_n = self.JOINT_NORMS.get(joint, (15, 150))
         recs = []
         if rom < min_n:
             recs.append(

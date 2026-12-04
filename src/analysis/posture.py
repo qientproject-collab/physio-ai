@@ -7,7 +7,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "aim_physio_mpl"))
 
@@ -19,6 +19,66 @@ import numpy as np
 DEFAULT_MODEL_PATH = str(
     Path(__file__).resolve().parents[2] / "models" / "mediapipe" / "pose_landmarker_heavy.task"
 )
+
+
+# shoulder_width / torso_length below this => subject is seen from the side
+SIDE_VIEW_RATIO = 0.35
+MIN_VISIBILITY = 0.35
+
+
+def compute_trunk_curve(
+    lm: dict, n_points: int = 24, min_visibility: float = MIN_VISIBILITY
+) -> Optional[dict]:
+    """Dynamic trunk midline that follows the body: head -> mid-shoulder -> mid-hip.
+
+    Returns pixel-space geometry for overlays, or None if shoulders/hips are not visible:
+      curve      list[(x, y)]  quadratic Bezier that passes THROUGH the neck point
+      head, neck, pelvis       anchor points
+      lean_deg   signed angle of pelvis->neck vs. true vertical (>0 = leans image-right)
+    The caller draws its own gravity plumb line from `pelvis`; the curve bends away
+    from it whenever head/shoulders shift relative to the pelvis.
+    """
+
+    def ok(i: int) -> bool:
+        pt = lm.get(i)
+        return bool(pt) and pt.get("visibility", 1.0) >= min_visibility
+
+    if not all(ok(i) for i in (11, 12, 23, 24)):
+        return None
+
+    def mid(a: int, b: int) -> np.ndarray:
+        return np.array(
+            [(lm[a]["x"] + lm[b]["x"]) / 2.0, (lm[a]["y"] + lm[b]["y"]) / 2.0]
+        )
+
+    neck = mid(11, 12)
+    pelvis = mid(23, 24)
+    if ok(7) and ok(8):
+        head = mid(7, 8)
+    elif ok(0):
+        head = np.array([lm[0]["x"], lm[0]["y"]])
+    else:
+        head = neck + (neck - pelvis) * 0.35  # extrapolate along torso axis
+
+    # Control point chosen so the Bezier passes exactly through the neck at t=0.5
+    ctrl = 2.0 * neck - 0.5 * (head + pelvis)
+    ts = np.linspace(0.0, 1.0, max(int(n_points), 3))
+    curve: List[Tuple[int, int]] = [
+        (
+            int(round(((1 - t) ** 2) * head[0] + 2 * (1 - t) * t * ctrl[0] + (t ** 2) * pelvis[0])),
+            int(round(((1 - t) ** 2) * head[1] + 2 * (1 - t) * t * ctrl[1] + (t ** 2) * pelvis[1])),
+        )
+        for t in ts
+    ]
+    v = neck - pelvis
+    lean = float(np.degrees(np.arctan2(v[0], -v[1])))
+    return {
+        "curve": curve,
+        "head": (float(head[0]), float(head[1])),
+        "neck": (float(neck[0]), float(neck[1])),
+        "pelvis": (float(pelvis[0]), float(pelvis[1])),
+        "lean_deg": round(lean, 1),
+    }
 
 
 def _validate_model_path(model_path: str) -> str:
@@ -138,33 +198,43 @@ class PostureAnalyzer:
 
         mid_shoulder = (shoulder_l + shoulder_r) / 2.0
         mid_hip = (hip_l + hip_r) / 2.0
-        spinal_vec = mid_shoulder - mid_hip
-        spinal_norm = np.linalg.norm(spinal_vec)
-        
-        # Sagittal plane: angle from vertical (0° = straight, >0° = flexion, <0° = extension)
-        # Using dot product with vertical unit vector
-        vertical = np.array([0.0, -1.0])  # points down in image
-        cos_sagittal = float(np.dot(spinal_vec, vertical) / max(spinal_norm, 1e-6))
-        sagittal_angle = float(np.degrees(np.arccos(np.clip(cos_sagittal, -1.0, 1.0))))
-        
-        # Frontal plane: tilt from vertical (0° = straight, >0° = tilt right, <0° = tilt left)
-        frontal_angle = float(np.degrees(np.arctan2(spinal_vec[0], -spinal_vec[1])))
-        
-        # Determine alignment category
-        if abs(sagittal_angle) < 10 and abs(frontal_angle) < 5:
-            alignment = "neutral"
-        elif sagittal_angle > 10:
-            alignment = "flexion"  # bending forward
-        elif sagittal_angle < -10:
-            alignment = "extension"  # arching back
-        elif abs(frontal_angle) > 10:
-            alignment = "lateral tilt"  # sideways lean
+        spinal_vec = mid_shoulder - mid_hip  # image coords: points "up" => dy < 0
+        torso_len = max(float(np.linalg.norm(spinal_vec)), 1e-6)
+        shoulder_width = float(np.linalg.norm(shoulder_l - shoulder_r))
+
+        # A single 2D camera can only measure ONE plane reliably:
+        #   frontal view (shoulders wide)  -> lateral lean   (frontal angle)
+        #   side view    (shoulders narrow) -> forward/back  (sagittal angle)
+        # The old code derived both from the same vector, so any sideways lean
+        # was mislabelled "flexion" and "extension" could never trigger.
+        view = "side" if shoulder_width < SIDE_VIEW_RATIO * torso_len else "frontal"
+
+        sagittal_angle = 0.0
+        frontal_angle = 0.0
+        if view == "frontal":
+            # signed: >0 = trunk leans toward image-right, <0 = image-left
+            frontal_angle = float(np.degrees(np.arctan2(spinal_vec[0], -spinal_vec[1])))
         else:
-            alignment = "neutral"
-        
-        # Save both angles for reporting
-        spinal_sagittal_deg = sagittal_angle
-        spinal_frontal_deg = frontal_angle
+            # signed: >0 = flexion (leaning toward the direction the nose points), <0 = extension
+            facing = 1.0 if (nose[0] - mid_shoulder[0]) >= 0 else -1.0
+            sagittal_angle = float(
+                np.degrees(np.arctan2(spinal_vec[0] * facing, -spinal_vec[1]))
+            )
+
+        if view == "frontal":
+            if abs(frontal_angle) > 10:
+                alignment = "lateral tilt"
+            elif abs(frontal_angle) >= 5:
+                alignment = "mild lateral tilt"
+            else:
+                alignment = "neutral"
+        else:
+            if sagittal_angle > 10:
+                alignment = "flexion"
+            elif sagittal_angle < -10:
+                alignment = "extension"
+            else:
+                alignment = "neutral"
 
         wrist_l = np.array([lm[LEFT_WRIST]["x"], lm[LEFT_WRIST]["y"]])
         wrist_r = np.array([lm[RIGHT_WRIST]["x"], lm[RIGHT_WRIST]["y"]])
@@ -172,10 +242,12 @@ class PostureAnalyzer:
         arm_r = float(np.linalg.norm(shoulder_r - wrist_r))
         asymmetry = abs(arm_l - arm_r) / max(arm_l + arm_r, 1e-6)
 
-        # Scoliosis detection: frontal plane tilt
+        # Trunk-lean screening (NOT a Cobb angle). Only valid in frontal view.
         scoliosis_diff = abs(frontal_angle)
         scoliosis_index = round(scoliosis_diff, 1)
-        if scoliosis_diff < 5:
+        if view == "side":
+            scoliosis_status = "not_assessed"
+        elif scoliosis_diff < 5:
             scoliosis_status = "normal"
         elif scoliosis_diff < 15:
             scoliosis_status = "mild"
@@ -285,11 +357,11 @@ class PostureAnalyzer:
             recs.append(
                 "Excessive extension detected. Practice abdominal bracing and pelvic tilts."
             )
-        if "lateral" in alignment_desc:
+        if "lateral tilt" in alignment_desc and "mild lateral" not in alignment_desc:
             recs.append(
                 "Lateral trunk tilt detected. Perform lateral flexion stretches and core strengthening."
             )
-        if scoliosis_status != "normal":
+        if scoliosis_status not in ("normal", "not_assessed"):
             recs.append(
                 f"Scoliosis screening: {scoliosis_status} frontal plane tilt ({scoliosis_diff:.1f}°). "
                 "Consult physical therapist for clinical evaluation."

@@ -104,13 +104,15 @@ def main():
     g.set_defaults(func=cmd_analyze_gait)
 
     # movement
+    from .analysis.movement import MovementAnalyzer
+
     m = sub.add_parser("analyze-movement", help="Analyze joint movement from video")
     m.add_argument("video", type=str, help="Path to video file")
     m.add_argument(
         "--joint",
         type=str,
         default="knee",
-        choices=["knee", "hip", "elbow", "shoulder"],
+        choices=list(MovementAnalyzer.JOINT_MAP.keys()),
     )
     m.set_defaults(func=cmd_analyze_movement)
 
