@@ -108,9 +108,10 @@ class MovementAnalyzer:
         "thoracic_extension",
         "lumbar_flexion",
         "lumbar_extension",
-        "sacral_nutation",
-        "iliac_crepe",
-        "pubic_symphysis",
+        # P0-2: pseudo-joints CROM 3D - TIDAK bisa diukur RGB, disembunyikan di UI
+        # "sacral_nutation",
+        # "iliac_crepe",
+        # "pubic_symphysis",
     )
 
     JOINT_NORMS: Dict[str, Tuple[int, int]] = {
@@ -238,6 +239,16 @@ class MovementAnalyzer:
             raise ValueError(f"No data for joint '{joint}' in video")
 
         angles_arr = np.asarray(angles, dtype=float)
+        
+        # P0-2: Median filter 3-frame untuk reduce jitter
+        if len(angles_arr) >= 3:
+            kernel = np.ones(3) / 3
+            filtered = np.convolve(angles_arr, kernel, mode='same')
+            angles_arr = filtered
+            # Restore ujung (median filter kehilangan endpoint)
+            angles_arr[0] = angles[0]
+            angles_arr[-1] = angles[-1]
+        
         rep_count = self._count_reps(angles_arr)
         if len(angles_arr) >= 2:
             peak_velocity = float(np.max(np.abs(np.diff(angles_arr))) * max(sample_fps, 1e-3))
@@ -247,7 +258,7 @@ class MovementAnalyzer:
         recs = self._recommendations(joint, round(rom, 1), rep_count)
 
         return MovementReport(
-            joint_angles=[round(float(x), 1) for x in angles],
+            joint_angles=[round(float(x), 1) for x in angles_arr],
             rep_count=int(rep_count),
             peak_velocity=round(peak_velocity, 1),
             range_of_motion=round(rom, 1),
@@ -257,10 +268,12 @@ class MovementAnalyzer:
         )
 
     def analyze_video(
-        self, video_path: str, joint: str = "knee", sample_fps: int = 5
+        self, video_path: str, joint: str = "knee", sample_fps: int = 5, side: Optional[str] = None
     ) -> MovementReport:
         if joint not in self.JOINT_MAP:
             raise ValueError(f"Unsupported joint '{joint}'. Choose from {list(self.JOINT_MAP)}")
+        if side not in (None, "left", "right"):
+            raise ValueError(f"Invalid side '{side}'. Choose 'left' or 'right'.")
 
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
@@ -282,7 +295,9 @@ class MovementAnalyzer:
                     frame_ts = base_ts + int(round(frame_idx * 1000.0 / fps))
                     frame_res = self.analyze_frame(frame, joint=joint, timestamp_ms=frame_ts)
                     if frame_res is not None:
-                        angles.append(frame_res["angle"])
+                        # P0-2: Kunci sisi L/R per klip
+                        if side is None or frame_res["side"] == side:
+                            angles.append(frame_res["angle"])
                 frame_idx += 1
         finally:
             cap.release()

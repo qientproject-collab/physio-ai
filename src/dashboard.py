@@ -410,7 +410,7 @@ def gdrive_download(url: str, tmp_dir: Optional[str] = None) -> Optional[str]:
 
 # ─── Auto-detect & Cached Batch Analysis ───
 def _run_media_analysis(
-    local_path: str, joint: str = "knee", pixel_scale: float = 0.5
+    local_path: str, joint: str = "knee", pixel_scale: float = 0.5, side: Optional[str] = None
 ) -> Dict[str, Any]:
     img_ext = os.path.splitext(local_path)[1].lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
     is_video = False
@@ -456,7 +456,7 @@ def _run_media_analysis(
             result["data"] = data
         elif duration < 15.0:
             result["type"] = "movement"
-            rep = get_movement_analyzer().analyze_video(local_path, joint=joint)
+            rep = get_movement_analyzer().analyze_video(local_path, joint=joint, side=side)
             result["data"] = asdict(rep)
         else:
             result["type"] = "gait"
@@ -470,23 +470,24 @@ def _run_media_analysis(
 
 @st.cache_data(ttl=900, max_entries=32, show_spinner=False)
 def analyze_media_cached(
-    file_hash: str, local_path: str, joint: str = "knee", pixel_scale: float = 0.5
+    file_hash: str, local_path: str, joint: str = "knee", pixel_scale: float = 0.5, side: Optional[str] = None
 ) -> Dict[str, Any]:
-    return _run_media_analysis(local_path, joint=joint, pixel_scale=pixel_scale)
+    return _run_media_analysis(local_path, joint=joint, pixel_scale=pixel_scale, side=side)
 
 
 def detect_and_analyze(
     local_path: str,
     joint: str = "knee",
     pixel_scale: float = 0.5,
+    side: Optional[str] = None,
     file_hash: Optional[str] = None,
 ) -> Dict[str, Any]:
     if file_hash is None and os.path.isfile(local_path):
         stat = os.stat(local_path)
         file_hash = f"{os.path.basename(local_path)}:{stat.st_size}:{int(stat.st_mtime_ns)}"
     if file_hash:
-        return analyze_media_cached(file_hash, local_path, joint=joint, pixel_scale=pixel_scale)
-    return _run_media_analysis(local_path, joint=joint, pixel_scale=pixel_scale)
+        return analyze_media_cached(file_hash, local_path, joint=joint, pixel_scale=pixel_scale, side=side)
+    return _run_media_analysis(local_path, joint=joint, pixel_scale=pixel_scale, side=side)
 
 
 def analysis_to_csv(
@@ -993,6 +994,12 @@ def render_dashboard() -> None:
                 joints,
                 index=default_idx,
             )
+            # P0-2: Kunci sisi L/R per klip
+            st.session_state.wc_side = st.selectbox(
+                "Sisi (opsional - biarkan 'Auto' untuk deteksi otomatis)",
+                ["Auto", "Left", "Right"],
+                index=0,
+            )
             st.caption("Posisikan sendi terlihat jelas dari samping atau depan.")
         elif wc_mode == "Gait":
             st.session_state.wc_scale = st.number_input(
@@ -1008,6 +1015,8 @@ def render_dashboard() -> None:
 
         joint = st.session_state.wc_joint
         scale = float(st.session_state.wc_scale)
+        side = st.session_state.get("wc_side", "Auto")
+        side_param = None if side == "Auto" else side.lower()
 
         use_browser_cam = st.checkbox(
             "Gunakan Browser Snapshot Camera (mode alternatif tanpa akses webcam lokal)",
@@ -1178,6 +1187,14 @@ def render_dashboard() -> None:
                     value=0.5,
                     step=0.01,
                 )
+            # P0-2: Sisi L/R per klip
+            upload_side = st.selectbox(
+                "Sisi (opsional - biarkan 'Auto' untuk deteksi otomatis)",
+                ["Auto", "Left", "Right"],
+                index=0,
+                key="upload_side",
+            )
+            upload_side_param = None if upload_side == "Auto" else upload_side.lower()
 
         if source == "📁 Upload File":
             uploaded = st.file_uploader(
@@ -1187,7 +1204,7 @@ def render_dashboard() -> None:
             if uploaded is not None:
                 raw_bytes = uploaded.getvalue()
                 file_hash, local_path = save_hashed_temp_file(raw_bytes, filename_hint=uploaded.name)
-                cache_key = f"{file_hash}:{upload_joint}:{upload_scale}"
+                cache_key = f"{file_hash}:{upload_joint}:{upload_scale}:{upload_side}"
                 prev = st.session_state.get("last_analysis")
                 if not prev or prev.get("cache_key") != cache_key:
                     with st.spinner("Mendeteksi tipe & menganalisis..."):
@@ -1195,6 +1212,7 @@ def render_dashboard() -> None:
                             local_path,
                             joint=upload_joint,
                             pixel_scale=upload_scale,
+                            side=upload_side_param,
                             file_hash=file_hash,
                         )
                     st.session_state.last_analysis = {
@@ -1212,9 +1230,10 @@ def render_dashboard() -> None:
                             local_path,
                             joint=upload_joint,
                             pixel_scale=upload_scale,
+                            side=upload_side_param,
                         )
                     st.session_state.last_analysis = {
-                        "cache_key": f"gdrive:{gurl}:{upload_joint}:{upload_scale}",
+                        "cache_key": f"gdrive:{gurl}:{upload_joint}:{upload_scale}:{upload_side}",
                         "filename": os.path.basename(local_path),
                         "result": res,
                     }

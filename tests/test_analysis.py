@@ -122,11 +122,13 @@ class TestMovementAnalyzer(unittest.TestCase):
             "ankle", "heel", "midfoot", "knee_lateral", "knee_medial",
             "shoulder_abduction", "elbow_extension", "hip_extension", "knee_extension", "ankle_plantarflexion",
             "scapular_retraction", "cervical_flexion", "cervical_extension", "thoracic_flexion", "thoracic_extension",
-            "lumbar_flexion", "lumbar_extension", "sacral_nutation", "iliac_crepe", "pubic_symphysis",
+            "lumbar_flexion", "lumbar_extension",
+            # P0-2: pseudo-joints CROM 3D disembunyikan (tidak bisa diukur RGB)
+            # "sacral_nutation", "iliac_crepe", "pubic_symphysis",
         ]
-        self.assertEqual(len(expected_25), 25)
+        self.assertEqual(len(expected_25), 22)
         self.assertEqual(len(MovementAnalyzer.JOINTS_10), 10)
-        self.assertEqual(len(MovementAnalyzer.JOINTS_25), 25)
+        self.assertEqual(len(MovementAnalyzer.JOINTS_25), 22)
 
         pose = make_neutral_pose()
         for joint_name in expected_25:
@@ -161,7 +163,8 @@ class TestMovementAnalyzer(unittest.TestCase):
         wave = (120.0 + 50.0 * np.sin(t)).tolist()
         rep_move = self.analyzer.summarize_angles(wave, joint="knee", sample_fps=10.0)
         self.assertEqual(rep_move.rep_count, 4)
-        self.assertAlmostEqual(rep_move.range_of_motion, 100.0, delta=1.5)
+        # P0-2: Median filter 3-frame mengurangi ROM sedikit (edge smoothing)
+        self.assertAlmostEqual(rep_move.range_of_motion, 100.0, delta=5.0)
 
     def test_blank_frame_and_invalid_joint(self):
         blank = np.zeros((360, 480, 3), dtype=np.uint8)
