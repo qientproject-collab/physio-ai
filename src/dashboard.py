@@ -113,21 +113,16 @@ HALO_COLOR = (0, 0, 0)
 
 def _put_label(
     img: np.ndarray, text: str, org: Tuple[int, int], color: Tuple[int, int, int],
-    scale: float = 0.5, thickness: int = 1, box: bool = True,
+    scale: float = 0.5, thickness: int = 1,
 ) -> None:
-    """Text with solid background box so it stays readable on any background.
+    """White text with dark shadow offset — readable on any background, no box.
     ASCII only: OpenCV Hershey fonts render '°' as '?'.
     """
-    (tw, th), baseline = cv2.getTextSize(
-        text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness
-    )
     x, y = int(org[0]), int(org[1])
-    pad = 2
-    if box:
-        cv2.rectangle(img, (x - pad, y - th - pad), (x + tw + pad, y + baseline + pad),
-                      (20, 24, 28), -1)
-    cv2.putText(img, text, (x + 1, y + 1), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0),
+    # Dark shadow (offset +2,+2)
+    cv2.putText(img, text, (x + 2, y + 2), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0),
                 thickness + 1, cv2.LINE_AA)
+    # White main text
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255),
                 thickness, cv2.LINE_AA)
 
