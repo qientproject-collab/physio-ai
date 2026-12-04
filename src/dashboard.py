@@ -245,10 +245,9 @@ def draw_pose_skeleton(
         # 2) Gravity plumb line (dashed, dark halo)
         _draw_dashed_line(
             frame_bgr, (int(px), plumb_bot), (int(px), plumb_top),
-            PLUMB_COLOR, thickness=max(1, line_w), halo=True,
+            PLUMB_COLOR, thickness=max(1, line_w), halo=False,
         )
-        cv2.circle(frame_bgr, (int(px), int(py)), dot_r + 1, HALO_COLOR, -1, cv2.LINE_AA)
-        cv2.circle(frame_bgr, (int(px), int(py)), max(2, dot_r - 1), PLUMB_COLOR, -1, cv2.LINE_AA)
+        cv2.circle(frame_bgr, (int(px), int(py)), max(2, dot_r), PLUMB_COLOR, -1, cv2.LINE_AA)
         # Label "Ref" di samping garis, bukan di ujung bawah
         _put_label(frame_bgr, "Ref", (int(px) + 8, top_y + 20), PLUMB_COLOR, scale=label_font)
 
