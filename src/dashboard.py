@@ -236,8 +236,7 @@ def draw_pose_skeleton(
 
         # 1) Dynamic trunk midline
         curve = np.array(trunk["curve"], dtype=np.int32).reshape(-1, 1, 2)
-        cv2.polylines(frame_bgr, [curve], False, HALO_COLOR, line_w + 2, cv2.LINE_AA)
-        cv2.polylines(frame_bgr, [curve], False, TRUNK_COLOR, line_w + 1, cv2.LINE_AA)
+        cv2.polylines(frame_bgr, [curve], False, TRUNK_COLOR, line_w, cv2.LINE_AA)
         # Label: sisi kiri atas frame, bukan di atas kepala (anti-terpotong)
         trunk_label = f"Trunk {trunk['lean_deg']:+.1f}deg"
         tx, ty = max(8, head_x - 110), max(20, top_y + 8)
