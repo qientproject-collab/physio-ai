@@ -8,9 +8,13 @@ import unittest
 from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
 import numpy as np
 
-import analyzer as core_analyzer
+from archive.analyzer import _angle_deg, _build_frame_entry
 from src.analysis.gait import GaitAnalyzer
 from src.analysis.movement import MovementAnalyzer
 from src.analysis.posture import PostureAnalyzer
@@ -274,13 +278,13 @@ class TestCoreAnalyzer3D(unittest.TestCase):
     def test_angle_deg_3d_and_2d_compatibility(self):
         # 90-degree bend purely in X-Z plane
         self.assertAlmostEqual(
-            core_analyzer._angle_deg((1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+            _angle_deg((1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
             90.0,
             places=4,
         )
         # 2D fallback compatibility
         self.assertAlmostEqual(
-            core_analyzer._angle_deg((0.0, 1.0), (0.0, 0.0), (1.0, 0.0)),
+            _angle_deg((0.0, 1.0), (0.0, 0.0), (1.0, 0.0)),
             90.0,
             places=4,
         )
@@ -289,7 +293,7 @@ class TestCoreAnalyzer3D(unittest.TestCase):
         pose = make_neutral_pose()
         pose[25].z = -0.25  # bend left knee toward camera in depth
         pose[0].z = -0.12
-        entry = core_analyzer._build_frame_entry(0, pose, w=640, h=480)
+        entry = _build_frame_entry(0, pose, w=640, h=480)
 
         self.assertTrue(entry["pose_found"])
         self.assertEqual(len(entry["pts"]), 33)
@@ -330,7 +334,8 @@ class TestCoreAnalyzer3D(unittest.TestCase):
             ),
         ):
             vid_path = os.path.join(tmpdir, "sample3d.mp4")
-            report = core_analyzer.analyze_video(vid_path, out_dir=tmpdir)
+            from archive.analyzer import analyze_video
+            report = analyze_video(vid_path, out_dir=tmpdir)
             self.assertTrue(report["ok"])
             self.assertEqual(report["pose_frames"], 2)
             self.assertIn("depth_avg", report)
