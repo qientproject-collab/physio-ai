@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import numpy as np
 
 from archive.analyzer import _angle_deg, _build_frame_entry
-from src.analysis.gait import GaitAnalyzer
+from src.analysis.gait import GAIT_PHASES, GaitAnalyzer
 from src.analysis.movement import MovementAnalyzer
 from src.analysis.posture import PostureAnalyzer
 from src.reports.generator import ReportGenerator
@@ -248,6 +248,77 @@ class TestGaitAnalyzer(unittest.TestCase):
         # Degenerate input
         self.assertEqual(GaitAnalyzer.estimate_pixel_scale(0.0, 50.0), 0.0)
         self.assertEqual(GaitAnalyzer.estimate_pixel_scale(100.0, 0.0), 0.0)
+
+    def test_gait_phase_detection_and_per_phase_symmetry(self):
+        """Deteksi heel_strike, foot_flat, midstance, heel_off + simetri per fase."""
+        self.assertEqual(GAIT_PHASES, ("heel_strike", "foot_flat", "midstance", "heel_off"))
+
+        def build_leg_wave(phase_offset: float, stance_share: float = 0.60):
+            # Simulasikan sinyal y tumit & y jari kaki (420 = menapak tanah, 380 = puncak swing)
+            heels, toes = [], []
+            for i in range(90):
+                t = i / 30.0
+                cyc = (t + phase_offset) % 1.0
+                if cyc < 0.10 * stance_share / 0.60:
+                    # heel_strike: tumit sudah menapak, jari kaki masih di atas
+                    h_y, t_y = 420.0, 395.0
+                elif cyc < 0.72 * stance_share:
+                    # foot_flat -> midstance: tumit & jari kaki menapak
+                    h_y, t_y = 420.0, 420.0
+                elif cyc < stance_share:
+                    # heel_off: tumit naik, jari kaki masih menapak
+                    h_y, t_y = 396.0, 420.0
+                else:
+                    # swing: keduanya terangkat
+                    h_y, t_y = 380.0, 382.0
+                heels.append(h_y)
+                toes.append(t_y)
+            return heels, toes
+
+        hl_sym, tl_sym = build_leg_wave(0.0, stance_share=0.60)
+        hr_sym, tr_sym = build_leg_wave(0.5, stance_share=0.60)
+        sym_samples = [
+            {
+                "time_s": i / 30.0,
+                "hip_x": 50.0 + 180.0 * (i / 30.0),
+                "heel_y": hl_sym[i],
+                "heel_l_y": hl_sym[i],
+                "heel_r_y": hr_sym[i],
+                "toe_l_y": tl_sym[i],
+                "toe_r_y": tr_sym[i],
+                "step_spread_px": 100.0,
+                "stride_est_cm": 100.0,
+                "knee_flexion_deg": 56.0,
+                "hip_flexion_deg": 30.0,
+            }
+            for i in range(90)
+        ]
+        phase_rep = self.analyzer.detect_phases(sym_samples, sample_fps=30.0)
+        for ph in GAIT_PHASES:
+            self.assertIn(ph, phase_rep.labels_left)
+            self.assertIn(ph, phase_rep.labels_right)
+            self.assertGreaterEqual(phase_rep.phase_symmetry[ph], 0.90)
+
+        metrics_sym = self.analyzer.summarize_samples(sym_samples, pixel_scale=0.5, sample_fps=30.0)
+        for ph in GAIT_PHASES:
+            self.assertIn(ph, metrics_sym.phase_symmetry)
+            self.assertGreaterEqual(metrics_sym.phase_symmetry[ph], 0.90)
+
+        # Tungkai kanan antalgik: stance memendek tajam (0.35 vs 0.62) -> simetri fase menurun
+        hl_asym, tl_asym = build_leg_wave(0.0, stance_share=0.62)
+        hr_asym, tr_asym = build_leg_wave(0.5, stance_share=0.35)
+        asym_samples = [
+            {
+                **sym_samples[i],
+                "heel_l_y": hl_asym[i],
+                "heel_r_y": hr_asym[i],
+                "toe_l_y": tl_asym[i],
+                "toe_r_y": tr_asym[i],
+            }
+            for i in range(90)
+        ]
+        asym_rep = self.analyzer.detect_phases(asym_samples, sample_fps=30.0)
+        self.assertLess(min(asym_rep.phase_symmetry[ph] for ph in GAIT_PHASES), 0.80)
 
 
 class TestReportGenerator(unittest.TestCase):

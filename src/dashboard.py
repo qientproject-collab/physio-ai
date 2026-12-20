@@ -25,12 +25,22 @@ if str(ROOT_DIR) not in sys.path:
 
 import cv2
 import numpy as np
+import pandas as pd
 import requests
 import streamlit as st
 
-from src.analysis.gait import GaitAnalyzer
+from src.analysis.gait import ALL_PHASES, GAIT_PHASES, PHASE_LABELS_ID, GaitAnalyzer
 from src.analysis.movement import MovementAnalyzer
 from src.analysis.posture import PostureAnalyzer, compute_trunk_curve
+from src.analysis.rom import (
+    CLINICAL_ROM_THRESHOLDS,
+    JOINTS_25,
+    ROMAnalyzer,
+    ROMAssessmentReport,
+    assess_joint_rom,
+    get_clinical_threshold,
+)
+from src.analysis.sitting import CVA_THRESHOLD_DEG, SeatedPostureAnalyzer, SeatedReport
 from src.reports.generator import ReportGenerator
 
 UPLOAD_CACHE_DIR = Path(tempfile.gettempdir()) / "aim_physio_uploads"
@@ -285,6 +295,8 @@ _ANALYZER_LOCKS: Dict[str, threading.Lock] = {
     "posture": threading.Lock(),
     "movement": threading.Lock(),
     "gait": threading.Lock(),
+    "sitting": threading.Lock(),
+    "rom": threading.Lock(),
 }
 
 
@@ -304,6 +316,16 @@ def get_gait_analyzer() -> GaitAnalyzer:
 
 
 @st.cache_resource(show_spinner=False)
+def get_sitting_analyzer() -> SeatedPostureAnalyzer:
+    return SeatedPostureAnalyzer()
+
+
+@st.cache_resource(show_spinner=False)
+def get_rom_analyzer() -> ROMAnalyzer:
+    return ROMAnalyzer()
+
+
+@st.cache_resource(show_spinner=False)
 def get_report_generator(use_llm: bool = True) -> ReportGenerator:
     return ReportGenerator(use_llm=use_llm)
 
@@ -315,6 +337,10 @@ def get_analyzer_for_mode(mode: str):
         return get_movement_analyzer()
     if mode == "Gait":
         return get_gait_analyzer()
+    if mode == "Sitting":
+        return get_sitting_analyzer()
+    if mode == "ROM":
+        return get_rom_analyzer()
     raise ValueError(f"Unsupported mode: {mode}")
 
 
@@ -972,13 +998,28 @@ def _init_session_state() -> None:
         "wc_max_frames": 0,
         "last_analysis": None,
         "last_report_text": None,
+        "sit_wc_running": False,
+        "sit_history": [],
+        "sit_last_state": None,
+        "sit_analysis": None,
+        "rom_wc_running": False,
+        "rom_history": {},
+        "rom_last_state": None,
+        "rom_analysis": None,
+        "gp_analysis": None,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
 
 
-def render_ai_report_section(report_type: str, data: dict, use_llm: bool, key_prefix: str) -> None:
+def render_ai_report_section(
+    report_type: str,
+    data: dict,
+    use_llm: bool,
+    key_prefix: str,
+    button_label: str = "🤖 Generate AI Report (llama3 / Template)",
+) -> None:
     st.divider()
     # P3: Form identitas pasien
     st.subheader("👤 Identitas Pasien")
@@ -1022,9 +1063,12 @@ def render_ai_report_section(report_type: str, data: dict, use_llm: bool, key_pr
         pain_vas=int(pain_vas),
         pain_location=pain_loc,
     )
-    btn_label = "🤖 Generate AI Report (llama3 / Template)"
-    if st.button(btn_label, key=f"{key_prefix}_gen_btn"):
-        payload = {k: v for k, v in data.items() if k not in {"raw_landmarks", "joint_angles"}}
+    if st.button(button_label, key=f"{key_prefix}_gen_btn"):
+        payload = {
+            k: v
+            for k, v in data.items()
+            if k not in {"raw_landmarks", "joint_angles", "phase_timeline", "rom_table", "results"}
+        }
         with st.spinner("Menyusun laporan fisioterapi..."):
             text = generate_report_cached(
                 report_type,
@@ -1055,48 +1099,1114 @@ def render_ai_report_section(report_type: str, data: dict, use_llm: bool, key_pr
         st.warning("⚠️ **SCREENING BUKAN DIAGNOSIS** - Hasil ini bersifat skrining & edukasi. Konsultasikan fisioterapis/ahli untuk evaluasi klinis.")
 
 
-# ─── Main Streamlit UI ───
-def render_dashboard() -> None:
-    st.set_page_config(page_title="AI'm Physio", page_icon="🏥", layout="wide")
-    _init_session_state()
+def draw_sitting_cva_overlay(
+    frame_bgr: np.ndarray,
+    landmarks: Optional[dict],
+    cva_deg: Optional[float] = None,
+    forward_head: bool = False,
+) -> None:
+    """Gambar overlay skeleton duduk beserta vektor Craniovertebral Angle (C7 -> tragus telinga)."""
+    draw_pose_skeleton(frame_bgr, landmarks)
+    if not landmarks:
+        return
+    sh_l, sh_r = landmarks.get(11), landmarks.get(12)
+    ear_l, ear_r = landmarks.get(7), landmarks.get(8)
+    if not (sh_l and sh_r and (ear_l or ear_r)):
+        return
 
-    st.title("🏥 AI'm Physio")
-    st.markdown("Auto-detect: upload foto/video, Google Drive, atau Webcam Live → analisis biomekanika → AI Report")
-
-    # Sidebar performance & camera controls
-    with st.sidebar:
-        st.header("⚙️ Performa & Pengaturan")
-        cam_kind = st.radio(
-            "Sumber kamera",
-            ["Kamera lokal / iPhone (Continuity)", "iPhone via Stream URL"],
-            help="Lihat docs/IPHONE_CAMERA_GUIDE.md untuk panduan setup iPhone.",
-        )
-        camera_source: Optional[CamSource] = 0
-        if cam_kind.startswith("Kamera lokal"):
-            camera_source = st.selectbox("Kamera (Device Index)", [0, 1, 2, 3, 4], index=0)
-            if st.button("🔍 Scan kamera (termasuk iPhone)"):
-                with st.spinner("Memindai kamera..."):
-                    st.session_state.cam_scan = probe_cameras()
-            for cam in st.session_state.get("cam_scan", []):
-                st.image(cam["thumb"], channels="BGR", caption=f"Index {cam['index']} · {cam['size']}")
-            if "cam_scan" in st.session_state and not st.session_state.cam_scan:
-                st.warning("Tidak ada kamera terdeteksi. Cek izin Camera untuk Terminal.")
+    c7_x = int(round((sh_l["x"] + sh_r["x"]) / 2.0))
+    c7_y = int(round((sh_l["y"] + sh_r["y"]) / 2.0))
+    if ear_l and ear_r:
+        vis_l = ear_l.get("visibility", 1.0)
+        vis_r = ear_r.get("visibility", 1.0)
+        if abs(ear_l["x"] - ear_r["x"]) < 24:
+            ear = ear_l if vis_l >= vis_r else ear_r
         else:
-            stream_url_raw = st.text_input(
-                "Stream URL",
-                placeholder="rtsp://192.168.1.20:8554/live  atau  http://192.168.1.20:8080/video",
+            ear = {"x": (ear_l["x"] + ear_r["x"]) / 2.0, "y": (ear_l["y"] + ear_r["y"]) / 2.0}
+    else:
+        ear = ear_l or ear_r
+    ear_x, ear_y = int(round(ear["x"])), int(round(ear["y"]))
+
+    horiz_dir = 1 if ear_x >= c7_x else -1
+    _draw_dashed_line(
+        frame_bgr,
+        (c7_x, c7_y),
+        (c7_x + horiz_dir * 70, c7_y),
+        (220, 220, 220),
+        thickness=1,
+        halo=True,
+    )
+    vec_color = (60, 80, 255) if forward_head else (80, 230, 120)
+    cv2.line(frame_bgr, (c7_x, c7_y), (ear_x, ear_y), vec_color, 2, cv2.LINE_AA)
+    cv2.circle(frame_bgr, (ear_x, ear_y), 4, vec_color, -1, cv2.LINE_AA)
+    if cva_deg is not None:
+        tag = "FHP" if forward_head else "OK"
+        lbl = f"CVA {cva_deg:.1f}deg ({tag})"
+        _put_label(
+            frame_bgr,
+            lbl,
+            (max(8, min(c7_x, ear_x) + 10), max(56, min(c7_y, ear_y) - 6)),
+            vec_color,
+            scale=0.52,
+            thickness=2,
+        )
+
+
+def process_sitting_webcam_step(
+    frame_bgr: np.ndarray,
+    analyzer: Any,
+    history: List[dict],
+    last_state: Optional[dict] = None,
+    *,
+    run_inference: bool = True,
+    timestamp_ms: Optional[int] = None,
+    max_width: int = 640,
+    max_history: int = MAX_WC_HISTORY,
+) -> Tuple[np.ndarray, List[dict], dict]:
+    """Proses satu frame webcam untuk analisis postur duduk real-time."""
+    display_frame = resize_frame(frame_bgr, max_width=max_width)
+    now_ms = int(timestamp_ms if timestamp_ms is not None else time.monotonic() * 1000)
+    now_s = now_ms / 1000.0
+
+    state: dict = (
+        dict(last_state)
+        if (last_state is not None and not run_inference)
+        else {
+            "detected": False,
+            "hud_text": "[Sitting] Menunggu subjek duduk terlihat...",
+            "summary": None,
+            "landmarks": None,
+            "error": None,
+        }
+    )
+
+    if run_inference:
+        try:
+            rep = analyzer.analyze_frame(display_frame, timestamp_ms=now_ms)
+            if rep is None:
+                state = {
+                    "detected": False,
+                    "hud_text": "[Sitting] Pastikan kepala & bahu terlihat di kamera...",
+                    "summary": last_state.get("summary") if last_state else None,
+                    "landmarks": None,
+                    "error": None,
+                }
+            else:
+                history.append(
+                    {
+                        "time_s": round(now_s, 2),
+                        "cva_deg": rep.cva_deg,
+                        "forward_head": rep.forward_head,
+                        "shoulder_tilt_deg": rep.shoulder_tilt_deg,
+                        "lumbar_flexion_deg": rep.lumbar_flexion_deg,
+                        "screen_distance_cm": rep.screen_distance_cm,
+                        "ergonomic_score": rep.ergonomic_score,
+                    }
+                )
+                summary = asdict(rep)
+                landmarks = summary.pop("raw_landmarks", None)
+                fhp_txt = "FHP!" if rep.forward_head else "OK"
+                hud = (
+                    f"Sitting | CVA:{rep.cva_deg:.1f}deg({fhp_txt}) "
+                    f"Shld:{rep.shoulder_tilt_deg:.1f}deg "
+                    f"Dist:{rep.screen_distance_cm:.0f}cm"
+                )
+                state = {
+                    "detected": True,
+                    "hud_text": hud,
+                    "summary": summary,
+                    "landmarks": landmarks,
+                    "error": None,
+                }
+        except Exception as exc:
+            state = {
+                "detected": False,
+                "hud_text": "[Sitting] Error pemrosesan frame",
+                "summary": last_state.get("summary") if last_state else None,
+                "landmarks": None,
+                "error": str(exc),
+            }
+
+    if len(history) > max_history:
+        del history[:-max_history]
+
+    summary_cur = state.get("summary") or {}
+    draw_sitting_cva_overlay(
+        display_frame,
+        state.get("landmarks"),
+        cva_deg=summary_cur.get("cva_deg"),
+        forward_head=bool(summary_cur.get("forward_head", False)),
+    )
+    draw_hud_overlay(
+        display_frame,
+        state.get("hud_text", "[Sitting] Ready"),
+        detected=bool(state.get("detected")),
+    )
+    return display_frame, history, state
+
+
+@st.cache_data(ttl=900, max_entries=24, show_spinner=False)
+def analyze_sitting_media_cached(file_hash: str, local_path: str) -> Dict[str, Any]:
+    """Analisis file gambar atau video untuk tab Sitting Posture dengan caching."""
+    ext = os.path.splitext(local_path)[1].lower()
+    is_img = ext in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    out: Dict[str, Any] = {
+        "is_video": not is_img,
+        "summary": None,
+        "timeline": [],
+        "preview_jpeg": None,
+        "error": None,
+    }
+    try:
+        with _ANALYZER_LOCKS["sitting"]:
+            analyzer = get_sitting_analyzer()
+            if is_img:
+                img = cv2.imread(local_path)
+                if img is None:
+                    raise ValueError("File gambar tidak dapat dibaca.")
+                rep = analyzer.analyze_image(img)
+                summary = asdict(rep)
+                raw_lm = summary.pop("raw_landmarks", None) or {}
+                vis_img = resize_frame(img, max_width=640)
+                sx = vis_img.shape[1] / float(img.shape[1])
+                scaled_lm = {k: {**v, "x": v["x"] * sx, "y": v["y"] * sx} for k, v in raw_lm.items()}
+                draw_sitting_cva_overlay(
+                    vis_img, scaled_lm, cva_deg=rep.cva_deg, forward_head=rep.forward_head
+                )
+                ok_jpg, buf = cv2.imencode(".jpg", vis_img)
+                if ok_jpg:
+                    out["preview_jpeg"] = buf.tobytes()
+                out["summary"] = summary
+            else:
+                reports = analyzer.analyze_video_timeline(local_path, sample_fps=5, max_frames=300)
+                agg = analyzer.summarize_reports(reports)
+                summary = asdict(agg)
+                summary.pop("raw_landmarks", None)
+                out["summary"] = summary
+                out["timeline"] = [
+                    {
+                        "frame_idx": idx,
+                        "cva_deg": r.cva_deg,
+                        "shoulder_tilt_deg": r.shoulder_tilt_deg,
+                        "lumbar_flexion_deg": r.lumbar_flexion_deg,
+                        "screen_distance_cm": r.screen_distance_cm,
+                        "ergonomic_score": r.ergonomic_score,
+                    }
+                    for idx, r in enumerate(reports)
+                ]
+    except Exception as exc:
+        out["error"] = str(exc)
+    return out
+
+
+@st.cache_data(ttl=900, max_entries=24, show_spinner=False)
+def analyze_rom_video_cached(
+    file_hash: str,
+    local_path: str,
+    joints_tuple: Tuple[str, ...],
+    side: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Analisis video ROM multi-sendi (JOINTS_25) dengan caching."""
+    out: Dict[str, Any] = {"report": None, "error": None}
+    try:
+        with _ANALYZER_LOCKS["rom"]:
+            rep = get_rom_analyzer().analyze_video(
+                local_path, joints=joints_tuple, sample_fps=5, side=side
             )
-            camera_source = validate_stream_url(stream_url_raw)
-            if stream_url_raw and camera_source is None:
-                st.error("URL harus diawali rtsp://, http://, atau https://")
-        frame_rotation = st.selectbox("Rotasi frame (°)", [0, 90, 180, 270], index=0)
-        target_fps = st.slider("Target Stream FPS (Throttling)", 5, 30, 15)
-        infer_interval_ms = st.slider("Interval Inferensi MediaPipe (ms)", 80, 500, 150, step=10)
-        stream_width = st.select_slider("Resolusi Stream (lebar px)", options=[480, 640, 960], value=640)
-        use_llm = st.toggle("Gunakan Local LLM (Ollama llama3)", value=True)
-        if st.button("🧹 Bersihkan Cache"):
-            st.cache_data.clear()
-            st.toast("Cache data dibersihkan.")
+            out["report"] = asdict(rep)
+    except Exception as exc:
+        out["error"] = str(exc)
+    return out
+
+
+@st.cache_data(ttl=900, max_entries=16, show_spinner=False)
+def analyze_gait_phases_cached(file_hash: str, local_path: str) -> Dict[str, Any]:
+    """Analisis detail fase gait (heel_strike, foot_flat, midstance, heel_off) dari video."""
+    out: Dict[str, Any] = {"phase_table": [], "timeline": [], "summary": None, "error": None}
+    try:
+        with _ANALYZER_LOCKS["gait"]:
+            rep = get_gait_analyzer().analyze_video_phases(local_path, sample_fps=20)
+            out["phase_table"] = rep.phase_table()
+            out["timeline"] = rep.timeline()
+            out["summary"] = {
+                "cycles_left": rep.cycles_left,
+                "cycles_right": rep.cycles_right,
+                "phase_symmetry": rep.phase_symmetry,
+                "overall_phase_symmetry": rep.overall_phase_symmetry,
+                "stance_percent": rep.stance_percent,
+                "method": rep.method,
+                "recommendations": rep.recommendations,
+            }
+    except Exception as exc:
+        out["error"] = str(exc)
+    return out
+
+
+def _style_rom_dataframe(df: pd.DataFrame):
+    """Beri kode warna klinis pada kolom status rom_table (tetap terbaca di tema terang & gelap)."""
+
+    def color_status(val: Any) -> str:
+        if val == "normal":
+            return "background-color: #dcfce7; color: #14532d; font-weight: 600;"
+        if val == "restricted":
+            return "background-color: #fee2e2; color: #7f1d1d; font-weight: 600;"
+        return ""
+
+    styler = df.style
+    map_fn = getattr(styler, "map", None) or getattr(styler, "applymap")
+    if "status" in df.columns:
+        styler = map_fn(color_status, subset=["status"])
+    return styler
+
+
+def _render_sitting_summary_block(
+    summary: Dict[str, Any],
+    timeline: Optional[List[dict]] = None,
+    preview_img: Optional[Any] = None,
+    use_llm: bool = True,
+    key_prefix: str = "sit",
+) -> None:
+    """Tampilkan ringkasan klinis postur duduk, grafik tren CVA, CSV, dan laporan AI."""
+    if preview_img is not None:
+        is_ndarray = isinstance(preview_img, np.ndarray)
+        st.image(
+            preview_img,
+            channels="BGR" if is_ndarray else "RGB",
+            caption="Visualisasi kerangka duduk & sudut Craniovertebral (CVA)",
+            width="stretch",
+            alt="Visualisasi postur duduk dengan vektor sudut craniovertebral dari bahu ke telinga",
+        )
+
+    fhp = bool(summary.get("forward_head", False))
+    cva_val = float(summary.get("cva_deg", 0.0))
+    if fhp:
+        st.warning(
+            f"CVA terukur {cva_val:.1f}° (< {CVA_THRESHOLD_DEG:.0f}°). Posisi kepala terlalu maju terhadap bahu.",
+            title="Forward head posture terdeteksi",
+        )
+    else:
+        st.success(
+            f"CVA terukur {cva_val:.1f}° (≥ {CVA_THRESHOLD_DEG:.0f}°). Alignment servikal-kepala baik.",
+            title="CVA dalam rentang ergonomis",
+        )
+
+    lumbar_labels = {
+        "normal": "Normal",
+        "mild_flexion": "Fleksi ringan",
+        "excessive_flexion": "Fleksi berlebih",
+        "reclined_slouch": "Terlalu bersandar",
+        "not_assessed": "Pinggul di luar frame",
+    }
+    dist_labels = {
+        "too_close": "Terlalu dekat (<45 cm)",
+        "optimal": "Optimal (45–85 cm)",
+        "too_far": "Jauh (>85 cm)",
+    }
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric(
+        "CVA (Craniovertebral)",
+        f"{cva_val:.1f}°",
+        delta="Forward head (<50°)" if fhp else "Normal (≥50°)",
+        delta_color="inverse" if fhp else "normal",
+    )
+    c2.metric("Kemiringan bahu", f"{float(summary.get('shoulder_tilt_deg', 0.0)):.1f}°")
+    c3.metric(
+        "Fleksi lumbal",
+        f"{float(summary.get('lumbar_flexion_deg', 0.0)):.1f}°",
+        delta=lumbar_labels.get(str(summary.get("lumbar_status", "normal")), "Normal"),
+        delta_color="off",
+    )
+    c4.metric(
+        "Jarak layar (proxy)",
+        f"{float(summary.get('screen_distance_cm', 0.0)):.0f} cm",
+        delta=dist_labels.get(str(summary.get("screen_distance_status", "optimal")), "Optimal"),
+        delta_color="off",
+    )
+    st.caption(
+        f"Skor ergonomi duduk: **{float(summary.get('ergonomic_score', 100.0)):.1f}/100** · "
+        f"Bidang kamera: `{summary.get('view_plane', 'frontal')}` · "
+        "Skrining ergonomi bukan diagnosis klinis."
+    )
+
+    if timeline and len(timeline) >= 2:
+        tl_df = pd.DataFrame(timeline).reset_index(drop=True)
+        x_col = "time_s" if "time_s" in tl_df.columns else "frame_idx"
+        tl_df[x_col] = tl_df[x_col].astype(str)
+        st.echarts_chart(
+            {
+                "legend": {},
+                "tooltip": {"trigger": "axis"},
+                "dataset": {"source": tl_df},
+                "xAxis": {"type": "category"},
+                "yAxis": {"type": "value", "name": "Derajat / cm"},
+                "series": [
+                    {"type": "line", "name": "CVA (°)", "encode": {"x": x_col, "y": "cva_deg"}},
+                    {
+                        "type": "line",
+                        "name": "Fleksi Lumbal (°)",
+                        "encode": {"x": x_col, "y": "lumbar_flexion_deg"},
+                    },
+                    {
+                        "type": "line",
+                        "name": "Jarak Layar (cm)",
+                        "encode": {"x": x_col, "y": "screen_distance_cm"},
+                    },
+                ],
+            },
+            height=260,
+            key=f"{key_prefix}_echarts_tl",
+            alt="Tren sudut CVA, fleksi lumbal, dan estimasi jarak layar sepanjang sesi duduk",
+        )
+
+    recs = summary.get("recommendations") or []
+    if recs:
+        st.markdown("**Rekomendasi ergonomi & fisioterapi:**")
+        for rec in recs:
+            st.write(f"• {rec}")
+
+    sit_csv = analysis_to_csv("sitting_posture", summary, history=timeline)
+    st.download_button(
+        ":material/download: Unduh CSV Postur Duduk",
+        data=sit_csv,
+        file_name="sitting_posture_report.csv",
+        mime="text/csv",
+        key=f"{key_prefix}_csv_dl",
+    )
+
+    report_payload = {
+        "shoulder_tilt_deg": summary.get("shoulder_tilt_deg", 0.0),
+        "head_tilt_deg": summary.get("head_tilt_deg", 0.0),
+        "pelvic_tilt_deg": 0.0,
+        "spinal_alignment": (
+            f"seated (CVA: {cva_val:.1f}°, lumbar flexion: {summary.get('lumbar_flexion_deg', 0.0)}°, "
+            f"screen dist: {summary.get('screen_distance_cm', 0.0)} cm)"
+        ),
+        "scoliosis_index": abs(float(summary.get("shoulder_tilt_deg", 0.0))),
+        "scoliosis_status": "normal",
+        "asymmetry_score": 0.0,
+        "cva_deg": cva_val,
+        "forward_head": fhp,
+        "lumbar_flexion_deg": summary.get("lumbar_flexion_deg", 0.0),
+        "screen_distance_cm": summary.get("screen_distance_cm", 0.0),
+        "recommendations": recs,
+    }
+    render_ai_report_section(
+        "posture",
+        report_payload,
+        use_llm=use_llm,
+        key_prefix=f"{key_prefix}_ai",
+        button_label=":material/description: Susun Laporan AI Postur Duduk",
+    )
+
+
+def render_sitting_posture_tab(
+    camera_source: Optional[CamSource],
+    frame_rotation: int,
+    target_fps: int,
+    infer_interval_ms: int,
+    stream_width: int,
+    use_llm: bool,
+) -> None:
+    """Render tab 'Sitting Posture' untuk analisis ergonomi duduk via upload atau webcam live."""
+    st.subheader("Ergonomi & Postur Duduk (Sitting Posture)")
+    st.caption(
+        "Evaluasi Craniovertebral Angle (CVA < 50° = Forward Head Posture), kemiringan bahu, "
+        "fleksi lumbal, serta estimasi jarak layar secara lokal."
+    )
+
+    sit_mode = st.segmented_control(
+        "Metode input postur duduk",
+        ["Upload Foto / Video", "Snapshot Browser", "Webcam Live Duduk"],
+        default="Upload Foto / Video",
+        required=True,
+        key="sit_input_mode",
+    )
+
+    if sit_mode == "Upload Foto / Video":
+        up = st.file_uploader(
+            "Unggah foto atau video posisi duduk kerja",
+            type=["jpg", "jpeg", "png", "mp4", "mov", "avi"],
+            key="sit_file_uploader",
+        )
+        if up is not None:
+            raw = up.getvalue()
+            f_hash, local_path = save_hashed_temp_file(raw, filename_hint=up.name)
+            with st.spinner("Menganalisis postur duduk..."):
+                res = analyze_sitting_media_cached(f_hash, local_path)
+            st.session_state.sit_analysis = {"filename": up.name, "result": res}
+
+        active_sit = st.session_state.get("sit_analysis")
+        if active_sit:
+            res = active_sit["result"]
+            if res.get("error"):
+                st.error(res["error"], title="Gagal menganalisis postur duduk")
+            elif res.get("summary"):
+                _render_sitting_summary_block(
+                    res["summary"],
+                    timeline=res.get("timeline"),
+                    preview_img=res.get("preview_jpeg"),
+                    use_llm=use_llm,
+                    key_prefix="sit_upload",
+                )
+        else:
+            st.info(
+                "Unggah foto atau video posisi duduk dari samping (direkomendasikan untuk akurasi CVA & lumbal) "
+                "atau dari depan layar kerja.",
+                title="Panduan pengambilan gambar duduk",
+            )
+
+    elif sit_mode == "Snapshot Browser":
+        snap = st.camera_input("Ambil foto posisi duduk dari kamera browser", key="sit_browser_snap")
+        if snap is not None:
+            arr = np.frombuffer(snap.getvalue(), dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is not None:
+                frame = rotate_frame(frame, frame_rotation)
+                with _ANALYZER_LOCKS["sitting"]:
+                    analyzer = get_sitting_analyzer()
+                    vis_frame, st.session_state.sit_history, state = process_sitting_webcam_step(
+                        frame,
+                        analyzer,
+                        st.session_state.sit_history,
+                        st.session_state.sit_last_state,
+                        run_inference=True,
+                        max_width=stream_width,
+                    )
+                st.session_state.sit_last_state = state
+                if state.get("error"):
+                    st.error(state["error"], title="Gagal memproses snapshot")
+                elif state.get("summary"):
+                    _render_sitting_summary_block(
+                        state["summary"],
+                        timeline=st.session_state.sit_history,
+                        preview_img=vis_frame,
+                        use_llm=use_llm,
+                        key_prefix="sit_snap",
+                    )
+                else:
+                    st.warning(
+                        "Pastikan kepala dan kedua bahu terlihat jelas di kamera.",
+                        title="Subjek belum terdeteksi",
+                    )
+
+    else:
+        with st.container(horizontal=True):
+            if st.button(":material/play_arrow: Mulai Kamera Duduk", key="sit_wc_start"):
+                st.session_state.sit_wc_running = True
+                st.session_state.sit_history = []
+                st.session_state.sit_last_state = None
+            if st.button(":material/stop: Hentikan Kamera Duduk", key="sit_wc_stop"):
+                st.session_state.sit_wc_running = False
+            if st.button(":material/delete: Reset Sesi Duduk", key="sit_wc_clear"):
+                st.session_state.sit_wc_running = False
+                st.session_state.sit_history = []
+                st.session_state.sit_last_state = None
+                st.rerun()
+
+        if st.session_state.sit_wc_running:
+            cap = open_webcam(camera_source) if camera_source is not None else cv2.VideoCapture()
+            if not cap.isOpened():
+                st.error(
+                    "Kamera tidak dapat dibuka. Periksa izin kamera atau gunakan mode Snapshot Browser.",
+                    title="Kamera tidak tersedia",
+                )
+                st.session_state.sit_wc_running = False
+            else:
+                analyzer = get_sitting_analyzer()
+                throttler = FrameThrottler(
+                    target_fps=target_fps,
+                    inference_interval_ms=infer_interval_ms,
+                    ui_interval_ms=250.0,
+                )
+                img_ph = st.empty()
+                kpi_ph = st.empty()
+                fc = 0
+                empty_reads = 0
+                max_frames = int(st.session_state.get("wc_max_frames", 0))
+                try:
+                    while cap.isOpened() and st.session_state.sit_wc_running:
+                        t0 = time.perf_counter()
+                        ret, frame = cap.read()
+                        if not ret or frame is None:
+                            if fc == 0 and empty_reads < 8:
+                                empty_reads += 1
+                                time.sleep(0.05)
+                                continue
+                            st.session_state.sit_wc_running = False
+                            break
+                        empty_reads = 0
+                        fc += 1
+                        frame = rotate_frame(frame, frame_rotation)
+                        now_mono = time.monotonic()
+                        with _ANALYZER_LOCKS["sitting"]:
+                            vis_frame, st.session_state.sit_history, state = process_sitting_webcam_step(
+                                frame,
+                                analyzer,
+                                st.session_state.sit_history,
+                                st.session_state.sit_last_state,
+                                run_inference=throttler.should_infer(now_mono),
+                                timestamp_ms=int(now_mono * 1000),
+                                max_width=stream_width,
+                            )
+                        state["frame_preview"] = vis_frame.copy()
+                        st.session_state.sit_last_state = state
+                        img_ph.image(
+                            vis_frame,
+                            channels="BGR",
+                            output_format="JPEG",
+                            width="stretch",
+                            alt="Streaming webcam postur duduk dengan overlay sudut CVA",
+                        )
+                        if throttler.should_update_ui(now_mono) and state.get("summary"):
+                            s = state["summary"]
+                            with kpi_ph.container():
+                                k1, k2, k3, k4 = st.columns(4)
+                                k1.metric("CVA", f"{s['cva_deg']:.1f}°")
+                                k2.metric("Kemiringan bahu", f"{s['shoulder_tilt_deg']:.1f}°")
+                                k3.metric("Fleksi lumbal", f"{s['lumbar_flexion_deg']:.1f}°")
+                                k4.metric("Jarak layar", f"{s['screen_distance_cm']:.0f} cm")
+                        if max_frames > 0 and fc >= max_frames:
+                            st.session_state.sit_wc_running = False
+                            break
+                        throttler.pace_frame(t0)
+                finally:
+                    cap.release()
+
+        sit_state = st.session_state.get("sit_last_state") or {}
+        if sit_state.get("summary") and not st.session_state.sit_wc_running:
+            _render_sitting_summary_block(
+                sit_state["summary"],
+                timeline=st.session_state.sit_history,
+                preview_img=sit_state.get("frame_preview"),
+                use_llm=use_llm,
+                key_prefix="sit_wc",
+            )
+
+
+def _render_rom_report_view(report_dict: Dict[str, Any], key_prefix: str = "rom") -> None:
+    """Tampilkan KPI ROM, rom_table dengan kode warna normal/restricted, dan grafik perbandingan."""
+    rows = report_dict.get("rom_table") or []
+    if not rows:
+        st.info("Belum ada data pengukuran ROM untuk ditampilkan.")
+        return
+
+    normal_cnt = int(report_dict.get("normal_count", 0))
+    restricted_cnt = int(report_dict.get("restricted_count", 0))
+    overall = str(report_dict.get("overall_status", "normal"))
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Sendi dievaluasi", f"{len(rows)}")
+    m2.metric("Status normal", f"{normal_cnt}")
+    m3.metric("Status restricted", f"{restricted_cnt}")
+    m4.metric("Kesimpulan ROM", "NORMAL" if overall == "normal" else "RESTRICTED")
+
+    df = pd.DataFrame(rows)
+    display_cols = [
+        c
+        for c in (
+            "joint",
+            "label",
+            "side",
+            "measured_rom_deg",
+            "threshold_min_deg",
+            "normal_max_deg",
+            "percent_of_normal",
+            "deficit_deg",
+            "status",
+        )
+        if c in df.columns
+    ]
+    df_view = df[display_cols].copy()
+
+    st.dataframe(
+        _style_rom_dataframe(df_view),
+        column_config={
+            "joint": st.column_config.TextColumn("Kode sendi"),
+            "label": st.column_config.TextColumn("Nama klinis"),
+            "side": st.column_config.TextColumn("Sisi"),
+            "measured_rom_deg": st.column_config.NumberColumn("ROM terukur", format="%.1f°"),
+            "threshold_min_deg": st.column_config.NumberColumn("Ambang klinis min", format="%.1f°"),
+            "normal_max_deg": st.column_config.NumberColumn("Referensi normal", format="%.1f°"),
+            "percent_of_normal": st.column_config.NumberColumn("% Normal", format="%.1f%%"),
+            "deficit_deg": st.column_config.NumberColumn("Defisit", format="%.1f°"),
+            "status": st.column_config.TextColumn("Status klinis"),
+        },
+        hide_index=True,
+        key=f"{key_prefix}_table_df",
+        alt="Tabel perbandingan ROM terukur terhadap ambang batas klinis dengan status normal atau restricted",
+    )
+
+    chart_df = df[["label", "measured_rom_deg", "threshold_min_deg", "normal_max_deg"]].copy()
+    chart_df["label"] = chart_df["label"].astype(str)
+    st.echarts_chart(
+        {
+            "legend": {},
+            "tooltip": {"trigger": "axis"},
+            "dataset": {"source": chart_df.reset_index(drop=True)},
+            "xAxis": {"type": "category", "axisLabel": {"rotate": 25}},
+            "yAxis": {"type": "value", "name": "Derajat (°)"},
+            "series": [
+                {
+                    "type": "bar",
+                    "name": "ROM Terukur (°)",
+                    "encode": {"x": "label", "y": "measured_rom_deg"},
+                },
+                {
+                    "type": "bar",
+                    "name": "Ambang Klinis Min (°)",
+                    "encode": {"x": "label", "y": "threshold_min_deg"},
+                },
+                {
+                    "type": "line",
+                    "name": "Referensi Normal Maks (°)",
+                    "encode": {"x": "label", "y": "normal_max_deg"},
+                },
+            ],
+        },
+        height=340,
+        key=f"{key_prefix}_echarts_bar",
+        alt="Grafik batang perbandingan ROM terukur terhadap ambang batas klinis dan referensi normal per sendi",
+    )
+
+    recs = report_dict.get("recommendations") or []
+    if recs:
+        st.markdown("**Rekomendasi klinis ROM:**")
+        for r in recs:
+            st.write(f"• {r}")
+
+    csv_buf = df_view.to_csv(index=False)
+    st.download_button(
+        ":material/download: Unduh Tabel ROM (CSV)",
+        data=csv_buf,
+        file_name="rom_assessment_table.csv",
+        mime="text/csv",
+        key=f"{key_prefix}_csv_dl",
+    )
+
+
+def render_rom_assessment_tab(
+    camera_source: Optional[CamSource],
+    frame_rotation: int,
+    target_fps: int,
+    infer_interval_ms: int,
+    stream_width: int,
+) -> None:
+    """Render tab 'ROM Assessment' berbasis JOINTS_25 dengan pemilih sendi, tabel, dan grafik ROM."""
+    st.subheader("Asesmen Range of Motion (ROM Assessment — JOINTS_25)")
+    st.caption(
+        "Evaluasi rentang gerak aktif terhadap ambang klinis fisioterapi pada 22 sendi JOINTS_25 "
+        "(status `normal` vs `restricted`)."
+    )
+
+    default_subset = [
+        "shoulder_flex",
+        "elbow_flex",
+        "hip_flex",
+        "knee_flex",
+        "ankle_flex",
+        "cervical_flexion",
+        "lumbar_flexion",
+    ]
+    col_sel1, col_sel2 = st.columns([3, 1])
+    with col_sel1:
+        picked_joints = st.multiselect(
+            "Pilih sendi dari JOINTS_25 untuk dievaluasi",
+            options=list(JOINTS_25),
+            default=default_subset,
+            format_func=lambda j: f"{get_clinical_threshold(j).label} ({j})",
+            key="rom_joints_multiselect",
+        )
+    with col_sel2:
+        side_choice = st.segmented_control(
+            "Sisi tubuh",
+            ["Auto", "Left", "Right"],
+            default="Auto",
+            required=True,
+            key="rom_side_choice",
+        )
+
+    active_joints: Tuple[str, ...] = tuple(picked_joints) if picked_joints else JOINTS_25
+    side_arg = None if side_choice == "Auto" else side_choice.lower()
+
+    rom_mode = st.segmented_control(
+        "Sumber pengukuran ROM",
+        ["Upload Video Gerakan", "Webcam Live ROM", "Kalkulator / Input ROM Klinis"],
+        default="Upload Video Gerakan",
+        required=True,
+        key="rom_input_mode",
+    )
+
+    if rom_mode == "Upload Video Gerakan":
+        vid = st.file_uploader(
+            "Unggah video gerakan aktif pasien",
+            type=["mp4", "mov", "avi"],
+            key="rom_video_uploader",
+        )
+        if vid is not None:
+            raw = vid.getvalue()
+            f_hash, local_path = save_hashed_temp_file(raw, filename_hint=vid.name)
+            with st.spinner("Menghitung ROM seluruh sendi pilihan..."):
+                res = analyze_rom_video_cached(f_hash, local_path, active_joints, side=side_arg)
+            st.session_state.rom_analysis = {"filename": vid.name, "result": res}
+
+        active_rom = st.session_state.get("rom_analysis")
+        if active_rom:
+            res = active_rom["result"]
+            if res.get("error"):
+                st.error(res["error"], title="Gagal menganalisis video ROM")
+            elif res.get("report"):
+                _render_rom_report_view(res["report"], key_prefix="rom_vid")
+        else:
+            with st.expander("Lihat tabel referensi ambang batas klinis JOINTS_25", expanded=True):
+                ref_rows = [
+                    {
+                        "Kode sendi": j,
+                        "Nama klinis": get_clinical_threshold(j).label,
+                        "Bidang gerak": get_clinical_threshold(j).plane,
+                        "Ambang normal min (°)": get_clinical_threshold(j).min_normal_deg,
+                        "ROM normal penuh (°)": get_clinical_threshold(j).normal_max_deg,
+                        "Referensi": get_clinical_threshold(j).reference,
+                    }
+                    for j in active_joints
+                ]
+                st.dataframe(
+                    pd.DataFrame(ref_rows),
+                    hide_index=True,
+                    key="rom_ref_table",
+                    alt="Tabel referensi nilai ambang batas klinis dan ROM normal penuh untuk setiap sendi JOINTS_25",
+                )
+
+    elif rom_mode == "Webcam Live ROM":
+        focus_joint = st.selectbox(
+            "Pilih sendi fokus untuk highlight overlay kamera",
+            options=list(active_joints),
+            format_func=lambda j: f"{get_clinical_threshold(j).label} ({j})",
+            key="rom_focus_joint",
+        )
+        with st.container(horizontal=True):
+            if st.button(":material/play_arrow: Mulai Rekam ROM", key="rom_wc_start"):
+                st.session_state.rom_wc_running = True
+                st.session_state.rom_history = {j: [] for j in active_joints}
+                st.session_state.rom_last_state = None
+            if st.button(":material/stop: Hentikan Rekam ROM", key="rom_wc_stop"):
+                st.session_state.rom_wc_running = False
+            if st.button(":material/delete: Reset Data ROM", key="rom_wc_reset"):
+                st.session_state.rom_wc_running = False
+                st.session_state.rom_history = {}
+                st.session_state.rom_last_state = None
+                st.rerun()
+
+        if st.session_state.rom_wc_running:
+            cap = open_webcam(camera_source) if camera_source is not None else cv2.VideoCapture()
+            if not cap.isOpened():
+                st.error(
+                    "Kamera tidak dapat dibuka. Periksa pengaturan perangkat kamera di sidebar.",
+                    title="Kamera tidak tersedia",
+                )
+                st.session_state.rom_wc_running = False
+            else:
+                rom_analyzer = get_rom_analyzer()
+                throttler = FrameThrottler(
+                    target_fps=target_fps,
+                    inference_interval_ms=infer_interval_ms,
+                    ui_interval_ms=250.0,
+                )
+                img_ph = st.empty()
+                stat_ph = st.empty()
+                fc = 0
+                empty_reads = 0
+                max_frames = int(st.session_state.get("wc_max_frames", 0))
+                hist_map: Dict[str, List[float]] = st.session_state.rom_history or {
+                    j: [] for j in active_joints
+                }
+                for j in active_joints:
+                    hist_map.setdefault(j, [])
+
+                try:
+                    while cap.isOpened() and st.session_state.rom_wc_running:
+                        t0 = time.perf_counter()
+                        ret, frame = cap.read()
+                        if not ret or frame is None:
+                            if fc == 0 and empty_reads < 8:
+                                empty_reads += 1
+                                time.sleep(0.05)
+                                continue
+                            st.session_state.rom_wc_running = False
+                            break
+                        empty_reads = 0
+                        fc += 1
+                        vis_frame = resize_frame(rotate_frame(frame, frame_rotation), max_width=stream_width)
+                        now_mono = time.monotonic()
+                        if throttler.should_infer(now_mono):
+                            with _ANALYZER_LOCKS["rom"]:
+                                obs = rom_analyzer.analyze_frame(
+                                    vis_frame,
+                                    joints=active_joints,
+                                    timestamp_ms=int(now_mono * 1000),
+                                    side=side_arg,
+                                )
+                            if obs is not None:
+                                for j_name, j_info in obs["joints"].items():
+                                    hist_map.setdefault(j_name, []).append(float(j_info["angle"]))
+                                    if len(hist_map[j_name]) > MAX_WC_HISTORY:
+                                        del hist_map[j_name][:-MAX_WC_HISTORY]
+                                foc = obs["joints"].get(focus_joint)
+                                cur_ang = foc["angle"] if foc else 0.0
+                                foc_series = hist_map.get(focus_joint, [cur_ang])
+                                cur_rom = max(foc_series) - min(foc_series) if foc_series else 0.0
+                                st.session_state.rom_last_state = {
+                                    "detected": True,
+                                    "landmarks": obs["landmarks"],
+                                    "highlight_points": foc["points"] if foc else None,
+                                    "hud_text": f"ROM {focus_joint} | Angle:{cur_ang:.1f}deg ROM:{cur_rom:.1f}deg",
+                                }
+                        cur_st = st.session_state.get("rom_last_state") or {}
+                        draw_pose_skeleton(
+                            vis_frame,
+                            cur_st.get("landmarks"),
+                            highlight_points=cur_st.get("highlight_points"),
+                        )
+                        draw_hud_overlay(
+                            vis_frame,
+                            cur_st.get("hud_text", "[ROM] Menunggu subjek terlihat..."),
+                            detected=bool(cur_st.get("detected")),
+                        )
+                        img_ph.image(
+                            vis_frame,
+                            channels="BGR",
+                            output_format="JPEG",
+                            width="stretch",
+                            alt="Streaming webcam asesmen ROM dengan highlight sendi fokus",
+                        )
+                        if throttler.should_update_ui(now_mono) and any(hist_map.values()):
+                            rep_live = rom_analyzer.summarize_joint_history(
+                                hist_map, joints=active_joints
+                            )
+                            with stat_ph.container():
+                                st.caption(
+                                    f"Frame: {fc} · Normal: {rep_live.normal_count} · "
+                                    f"Restricted: {rep_live.restricted_count}"
+                                )
+                        if max_frames > 0 and fc >= max_frames:
+                            st.session_state.rom_wc_running = False
+                            break
+                        throttler.pace_frame(t0)
+                finally:
+                    cap.release()
+                st.session_state.rom_history = hist_map
+
+        hist_saved = st.session_state.get("rom_history") or {}
+        if any(hist_saved.values()) and not st.session_state.rom_wc_running:
+            rep_done = get_rom_analyzer().summarize_joint_history(
+                hist_saved,
+                sides={j: (side_arg or "left") for j in active_joints},
+                joints=active_joints,
+            )
+            _render_rom_report_view(asdict(rep_done), key_prefix="rom_wc")
+
+    else:
+        st.caption(
+            "Masukkan hasil pengukuran ROM (mis. dari goniometer atau observasi klinis) untuk "
+            "mengevaluasi status `normal` vs `restricted` dan membandingkannya pada grafik."
+        )
+        manual_results = []
+        manual_table = []
+        cols = st.columns(2)
+        chosen_side_str = side_arg or "left"
+        for idx, j in enumerate(active_joints):
+            th = get_clinical_threshold(j)
+            with cols[idx % 2]:
+                val = st.slider(
+                    f"{th.label} ({j}) [target ≥ {th.min_normal_deg:.0f}°]",
+                    min_value=0.0,
+                    max_value=float(max(190.0, th.normal_max_deg + 20.0)),
+                    value=float(th.min_normal_deg),
+                    step=1.0,
+                    key=f"rom_manual_slider_{j}",
+                )
+            res_j = assess_joint_rom(j, val, side=chosen_side_str)
+            manual_results.append(asdict(res_j))
+            manual_table.append(
+                {
+                    "joint": res_j.joint,
+                    "label": res_j.label,
+                    "side": res_j.side,
+                    "measured_rom_deg": res_j.measured_rom_deg,
+                    "min_angle_deg": res_j.min_angle_deg,
+                    "max_angle_deg": res_j.max_angle_deg,
+                    "threshold_min_deg": res_j.threshold_min_deg,
+                    "normal_max_deg": res_j.normal_max_deg,
+                    "percent_of_normal": res_j.percent_of_normal,
+                    "deficit_deg": res_j.deficit_deg,
+                    "status": res_j.status,
+                    "color": res_j.color,
+                }
+            )
+        norm_c = sum(1 for r in manual_results if r["status"] == "normal")
+        rest_c = sum(1 for r in manual_results if r["status"] == "restricted")
+        recs_m = [r["recommendation"] for r in manual_results if r["status"] == "restricted"] or [
+            "Seluruh sendi yang dievaluasi berada dalam batas klinis normal."
+        ]
+        manual_report = {
+            "results": manual_results,
+            "rom_table": manual_table,
+            "normal_count": norm_c,
+            "restricted_count": rest_c,
+            "overall_status": "normal" if rest_c == 0 else "restricted",
+            "recommendations": recs_m,
+        }
+        _render_rom_report_view(manual_report, key_prefix="rom_manual")
+
+
+def render_gait_phases_tab() -> None:
+    """Render tab 'Gait Phases' untuk visualisasi timeline fase gait dan simetri per fase."""
+    st.subheader("Analisis Fase Gait & Simetri Per Fase (Gait Phases)")
+    st.caption(
+        "Deteksi sub-fase stance (`heel_strike`, `foot_flat`, `midstance`, `heel_off`) "
+        "dan fase `swing` beserta indeks simetri kiri-kanan per fase."
+    )
+
+    gp_vid = st.file_uploader(
+        "Unggah video berjalan untuk analisis detail fase gait",
+        type=["mp4", "mov", "avi"],
+        key="gp_video_uploader",
+    )
+    if gp_vid is not None:
+        raw = gp_vid.getvalue()
+        f_hash, local_path = save_hashed_temp_file(raw, filename_hint=gp_vid.name)
+        with st.spinner("Mendeteksi fase gait per frame..."):
+            st.session_state.gp_analysis = {
+                "filename": gp_vid.name,
+                "result": analyze_gait_phases_cached(f_hash, local_path),
+            }
+
+    active_gp = st.session_state.get("gp_analysis")
+    if active_gp and active_gp["result"].get("error"):
+        st.error(active_gp["result"]["error"], title="Gagal mendeteksi fase gait")
+        return
+
+    phase_table: List[dict] = []
+    timeline: List[dict] = []
+    phase_sym: Dict[str, float] = {}
+    recs: List[str] = []
+
+    if active_gp and active_gp["result"].get("summary"):
+        res = active_gp["result"]
+        phase_table = res["phase_table"]
+        timeline = res["timeline"]
+        phase_sym = res["summary"].get("phase_symmetry") or {}
+        recs = res["summary"].get("recommendations") or []
+    else:
+        # Fallback: tampilkan data fase dari sesi Gait di tab utama bila sudah tersedia
+        last_up = st.session_state.get("last_analysis")
+        if last_up and (last_up.get("result") or {}).get("type") == "gait":
+            gdata = last_up["result"].get("data") or {}
+            phase_sym = gdata.get("phase_symmetry") or {}
+            timeline = gdata.get("phase_timeline") or []
+            durs = gdata.get("phase_durations_s") or {}
+            props = gdata.get("phase_proportions") or {}
+            if durs or phase_sym:
+                phase_table = [
+                    {
+                        "phase": ph,
+                        "label": PHASE_LABELS_ID.get(ph, ph),
+                        "duration_s": durs.get(ph, 0.0),
+                        "stance_share": props.get(ph, 0.0),
+                        "symmetry": phase_sym.get(ph, 1.0),
+                    }
+                    for ph in GAIT_PHASES
+                ]
+            recs = gdata.get("recommendations") or []
+
+    if not phase_table and not timeline:
+        st.info(
+            "Unggah video berjalan pada form di atas (atau jalankan analisis video Gait di tab utama) "
+            "untuk menampilkan timeline `heel_strike`, `foot_flat`, `midstance`, dan `heel_off`.",
+            title="Belum ada data siklus gait",
+        )
+        return
+
+    if phase_sym:
+        cols = st.columns(4)
+        for idx, ph in enumerate(GAIT_PHASES):
+            sym_val = phase_sym.get(ph)
+            cols[idx].metric(
+                PHASE_LABELS_ID.get(ph, ph).split("(")[0].strip(),
+                f"{sym_val:.2f}" if sym_val is not None else "N/A",
+                delta="Simetris" if (sym_val is None or sym_val >= 0.8) else "Asimetri (<0.80)",
+                delta_color="normal" if (sym_val is None or sym_val >= 0.8) else "inverse",
+            )
+
+    if phase_table:
+        st.dataframe(
+            pd.DataFrame(phase_table),
+            hide_index=True,
+            key="gp_phase_df",
+            alt="Tabel durasi dan indeks simetri kiri-kanan untuk setiap fase gait",
+        )
+
+    if timeline:
+        phase_to_num = {
+            "swing": 0,
+            "heel_off": 1,
+            "midstance": 2,
+            "foot_flat": 3,
+            "heel_strike": 4,
+        }
+        tl_df = pd.DataFrame(timeline).copy()
+        if "left" in tl_df.columns and "right" in tl_df.columns:
+            tl_df["time_label"] = tl_df["time_s"].astype(str)
+            tl_df["left_code"] = tl_df["left"].map(phase_to_num).fillna(0).astype(int)
+            tl_df["right_code"] = tl_df["right"].map(phase_to_num).fillna(0).astype(int)
+            st.echarts_chart(
+                {
+                    "legend": {},
+                    "tooltip": {"trigger": "axis"},
+                    "dataset": {"source": tl_df[["time_label", "left_code", "right_code"]].reset_index(drop=True)},
+                    "xAxis": {"type": "category", "name": "Waktu (s)"},
+                    "yAxis": {
+                        "type": "value",
+                        "min": 0,
+                        "max": 4,
+                        "interval": 1,
+                        "name": "Kode Fase (0=Swing .. 4=Heel Strike)",
+                    },
+                    "series": [
+                        {
+                            "type": "line",
+                            "step": "end",
+                            "name": "Tungkai Kiri",
+                            "encode": {"x": "time_label", "y": "left_code"},
+                        },
+                        {
+                            "type": "line",
+                            "step": "end",
+                            "name": "Tungkai Kanan",
+                            "encode": {"x": "time_label", "y": "right_code"},
+                        },
+                    ],
+                },
+                height=280,
+                key="gp_timeline_echarts",
+                alt="Timeline transisi fase gait tungkai kiri dan kanan dari heel strike hingga swing",
+            )
+
+    if recs:
+        st.markdown("**Catatan klinis fase gait:**")
+        for r in recs:
+            st.write(f"• {r}")
+
+
+def _render_primary_analysis_tab(
+    camera_source: Optional[CamSource],
+    frame_rotation: int,
+    target_fps: int,
+    infer_interval_ms: int,
+    stream_width: int,
+    use_llm: bool,
+) -> None:
+    """Render alur utama Posture, Movement, dan Gait (Upload, Google Drive, dan Webcam Live)."""
 
     source = st.radio(
         "Sumber",
@@ -1180,7 +2290,13 @@ def render_dashboard() -> None:
                     )
                     st.session_state.wc_last_state = state
                     state["frame_preview"] = vis_frame.copy()
-                    st.image(vis_frame, channels="BGR", output_format="JPEG", width="stretch")
+                    st.image(
+                        vis_frame,
+                        channels="BGR",
+                        output_format="JPEG",
+                        width="stretch",
+                        alt="Hasil tangkapan kamera browser dengan overlay kerangka tubuh",
+                    )
                     snap_ph = st.empty()
                     render_live_status(snap_ph, wc_mode, state, len(st.session_state.wc_results))
         else:
@@ -1258,6 +2374,7 @@ def render_dashboard() -> None:
                                 channels="BGR",
                                 output_format="JPEG",
                                 width="stretch",
+                                alt="Streaming webcam live dengan overlay analisis biomekanik",
                             )
                             if throttler.should_update_ui(now_mono):
                                 render_live_status(status_ph, mode, state, fc)
@@ -1279,7 +2396,12 @@ def render_dashboard() -> None:
             # ── Tampilkan frame terakhir dengan overlay (skeleton + trunk + plumb) ──
             if last_state.get("frame_preview") is not None:
                 st.markdown("**Frame terakhir (overlay):**")
-                st.image(last_state["frame_preview"], channels="BGR", width="stretch")
+                st.image(
+                    last_state["frame_preview"],
+                    channels="BGR",
+                    width="stretch",
+                    alt="Frame terakhir sesi webcam dengan garis referensi postur dan sendi",
+                )
 
             # ── Ringkasan metrik ──
             st.success(f"✅ {len(st.session_state.wc_results)} frame terproses — {wc_mode}")
@@ -1331,17 +2453,29 @@ def render_dashboard() -> None:
                 if len(st.session_state.wc_results) >= 2:
                     if wc_mode == "Posture":
                         st.caption("Postur per frame (°)")
-                        st.line_chart(st.session_state.wc_results, height=200)
+                        st.line_chart(
+                            st.session_state.wc_results,
+                            height=200,
+                            alt="Tren sudut kemiringan postur tubuh per frame selama sesi webcam",
+                        )
                     elif wc_mode == "Gait":
                         gait_samples = [e for e in st.session_state.wc_results if "stride_est_cm" in e]
                         if gait_samples:
                             st.caption("Gait per sample (cm)")
-                            st.line_chart(gait_samples, height=200)
+                            st.line_chart(
+                                gait_samples,
+                                height=200,
+                                alt="Tren estimasi panjang langkah dan kinematika gait per sampel",
+                            )
                     elif wc_mode == "Movement":
                         mov_angles = [e for e in st.session_state.wc_results if "angle" in e]
                         if mov_angles:
                             st.caption(f"{summary.get('joint','joint')} angle per frame (°)")
-                            st.line_chart(mov_angles, height=200)
+                            st.line_chart(
+                                mov_angles,
+                                height=200,
+                                alt="Tren perubahan sudut sendi per frame selama sesi latihan",
+                            )
 
                 # ── Rekomendasi ──
                 if summary.get("recommendations"):
@@ -1518,12 +2652,23 @@ def render_dashboard() -> None:
                 st.subheader(f"Deteksi: {type_label.get(res['type'], res['type'])}")
                 st.caption(f"Durasi: {res['duration']:.1f}s → otomatis {res['type']}")
                 if res.get("preview_jpeg"):
-                    st.image(res["preview_jpeg"], caption="Visualisasi Postur & Plumb Line", width="stretch")
+                    st.image(
+                        res["preview_jpeg"],
+                        caption="Visualisasi Postur & Plumb Line",
+                        width="stretch",
+                        alt="Visualisasi kerangka postur dan garis referensi gravitasi pada gambar unggahan",
+                    )
                 d = res["data"]
-                display_data = {k: v for k, v in d.items() if k != "joint_angles"}
+                display_data = {
+                    k: v for k, v in d.items() if k not in {"joint_angles", "phase_timeline"}
+                }
                 st.json(display_data, expanded=False)
                 if "joint_angles" in d and d["joint_angles"]:
-                    st.line_chart(d["joint_angles"], height=180)
+                    st.line_chart(
+                        d["joint_angles"],
+                        height=180,
+                        alt="Kurva perubahan sudut sendi sepanjang durasi video yang diunggah",
+                    )
                 st.markdown("**Rekomendasi:**")
                 for r in d.get("recommendations", []):
                     st.write(f"• {r}")
@@ -1544,6 +2689,89 @@ def render_dashboard() -> None:
                     use_llm=use_llm,
                     key_prefix="upload",
                 )
+
+
+# ─── Main Streamlit UI ───
+def render_dashboard() -> None:
+    st.set_page_config(page_title="AI'm Physio", page_icon="🏥", layout="wide")
+    _init_session_state()
+
+    st.title("🏥 AI'm Physio")
+    st.markdown(
+        "Auto-detect: upload foto/video, Google Drive, atau Webcam Live → analisis biomekanika → AI Report"
+    )
+
+    # Sidebar performance & camera controls
+    with st.sidebar:
+        st.header("⚙️ Performa & Pengaturan")
+        cam_kind = st.radio(
+            "Sumber kamera",
+            ["Kamera lokal / iPhone (Continuity)", "iPhone via Stream URL"],
+            help="Lihat docs/IPHONE_CAMERA_GUIDE.md untuk panduan setup iPhone.",
+        )
+        camera_source: Optional[CamSource] = 0
+        if cam_kind.startswith("Kamera lokal"):
+            camera_source = st.selectbox("Kamera (Device Index)", [0, 1, 2, 3, 4], index=0)
+            if st.button("🔍 Scan kamera (termasuk iPhone)"):
+                with st.spinner("Memindai kamera..."):
+                    st.session_state.cam_scan = probe_cameras()
+            for cam in st.session_state.get("cam_scan", []):
+                st.image(
+                    cam["thumb"],
+                    channels="BGR",
+                    caption=f"Index {cam['index']} · {cam['size']}",
+                    alt=f"Pratinjau kamera lokal indeks {cam['index']} beresolusi {cam['size']}",
+                )
+            if "cam_scan" in st.session_state and not st.session_state.cam_scan:
+                st.warning("Tidak ada kamera terdeteksi. Cek izin Camera untuk Terminal.")
+        else:
+            stream_url_raw = st.text_input(
+                "Stream URL",
+                placeholder="rtsp://192.168.1.20:8554/live  atau  http://192.168.1.20:8080/video",
+            )
+            camera_source = validate_stream_url(stream_url_raw)
+            if stream_url_raw and camera_source is None:
+                st.error("URL harus diawali rtsp://, http://, atau https://")
+        frame_rotation = st.selectbox("Rotasi frame (°)", [0, 90, 180, 270], index=0)
+        target_fps = st.slider("Target Stream FPS (Throttling)", 5, 30, 15)
+        infer_interval_ms = st.slider("Interval Inferensi MediaPipe (ms)", 80, 500, 150, step=10)
+        stream_width = st.select_slider("Resolusi Stream (lebar px)", options=[480, 640, 960], value=640)
+        use_llm = st.toggle("Gunakan Local LLM (Ollama llama3)", value=True)
+        if st.button("🧹 Bersihkan Cache"):
+            st.cache_data.clear()
+            st.toast("Cache data dibersihkan.")
+
+    tab_main, tab_sitting, tab_rom, tab_gait_phases = st.tabs(
+        ["Posture, Movement & Gait", "Sitting Posture", "ROM Assessment", "Gait Phases"]
+    )
+    with tab_main:
+        _render_primary_analysis_tab(
+            camera_source=camera_source,
+            frame_rotation=frame_rotation,
+            target_fps=target_fps,
+            infer_interval_ms=infer_interval_ms,
+            stream_width=stream_width,
+            use_llm=use_llm,
+        )
+    with tab_sitting:
+        render_sitting_posture_tab(
+            camera_source=camera_source,
+            frame_rotation=frame_rotation,
+            target_fps=target_fps,
+            infer_interval_ms=infer_interval_ms,
+            stream_width=stream_width,
+            use_llm=use_llm,
+        )
+    with tab_rom:
+        render_rom_assessment_tab(
+            camera_source=camera_source,
+            frame_rotation=frame_rotation,
+            target_fps=target_fps,
+            infer_interval_ms=infer_interval_ms,
+            stream_width=stream_width,
+        )
+    with tab_gait_phases:
+        render_gait_phases_tab()
 
 
 if __name__ == "__main__":
