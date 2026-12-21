@@ -41,6 +41,14 @@ from src.analysis.rom import (
     get_clinical_threshold,
 )
 from src.analysis.sitting import CVA_THRESHOLD_DEG, SeatedPostureAnalyzer, SeatedReport
+from src.edu_diagram import (
+    FIELDS as EDU_FIELDS,
+    PRESETS as EDU_PRESETS,
+    NINEROUTER_IMAGE_MODEL,
+    SAFETY_DISCLAIMER as EDU_SAFETY,
+    build_prompt as edu_build_prompt,
+    generate_diagram as edu_generate_diagram,
+)
 from src.reports.generator import ReportGenerator
 
 UPLOAD_CACHE_DIR = Path(tempfile.gettempdir()) / "aim_physio_uploads"
@@ -2741,8 +2749,8 @@ def render_dashboard() -> None:
             st.cache_data.clear()
             st.toast("Cache data dibersihkan.")
 
-    tab_main, tab_sitting, tab_rom, tab_gait_phases = st.tabs(
-        ["Posture, Movement & Gait", "Sitting Posture", "ROM Assessment", "Gait Phases"]
+    tab_main, tab_sitting, tab_rom, tab_gait_phases, tab_edu = st.tabs(
+        ["Posture, Movement & Gait", "Sitting Posture", "ROM Assessment", "Gait Phases", "Diagram Edukasi"]
     )
     with tab_main:
         _render_primary_analysis_tab(
@@ -2772,6 +2780,74 @@ def render_dashboard() -> None:
         )
     with tab_gait_phases:
         render_gait_phases_tab()
+    with tab_edu:
+        render_edu_diagram_tab()
+
+
+# ─── Tab: Diagram Edukasi ─────────────────────────────────────────────────────
+def render_edu_diagram_tab() -> None:
+    st.header("📐 Diagram Edukasi AI")
+    st.markdown(
+        "Generate diagram neuro/anatomi dari deskripsi 6 field — "
+        "untuk menjelaskan kondisi & penanganan ke pasien."
+    )
+
+    # Preset selector
+    preset_names = [p["title"] for p in EDU_PRESETS] + ["— Kosong (custom) —"]
+    preset_choice = st.selectbox("Pilih template", preset_names, index=0)
+
+    if preset_choice != "— Kosong (custom) —":
+        init_fields = EDU_PRESETS[preset_names.index(preset_choice)]["fields"]
+    else:
+        init_fields = {f["key"]: "" for f in EDU_FIELDS}
+
+    # 6-field form
+    st.subheader("Formulir 6 Field")
+    c1, c2 = st.columns(2)
+    fvals: Dict[str, str] = {}
+    for i, f in enumerate(EDU_FIELDS):
+        with c1 if i % 2 == 0 else c2:
+            fvals[f["key"]] = st.text_input(
+                f["label"],
+                value=init_fields.get(f["key"], ""),
+                placeholder=f["placeholder"],
+                key=f"edu_{f['key']}",
+            )
+
+    prompt_preview = edu_build_prompt(fvals)
+    with st.expander("🔍 Preview prompt"):
+        st.code(prompt_preview, language="text")
+
+    st.markdown("---")
+    st.markdown(EDU_SAFETY)
+
+    col_a, col_b = st.columns([1, 2])
+    with col_a:
+        size_choice = st.selectbox("Resolusi", ["1024x1024", "1024x768", "768x1024", "512x512"], index=0)
+        model_choice = st.text_input(
+            "Model",
+            value=NINEROUTER_IMAGE_MODEL,
+            help="Override model gambar. Default: openrouter/google/gemini-3.1-flash-image",
+        )
+        gen_btn = st.button("⚡ Generate Diagram", type="primary")
+
+    if gen_btn:
+        with st.spinner(f"Generating diagram via {model_choice}..."):
+            res = edu_generate_diagram(fvals, model=model_choice, size=size_choice)
+        if res["ok"] and res["image_bytes"]:
+            import io
+            buf = io.BytesIO(res["image_bytes"])
+            st.image(buf, caption=f"Model: {res['model']}", use_container_width=True)
+            st.download_button(
+                "⬇️ Unduh PNG",
+                data=res["image_bytes"],
+                file_name=f"diagram_{res['model'].split('/')[-1]}.png",
+                mime="image/png",
+            )
+            st.success(f"✅ Generated ({len(res['image_bytes'])} bytes)")
+        else:
+            st.error(f"❌ Gagal: {res['error']}")
+            st.info(f"Model: `{res['model']}`")
 
 
 if __name__ == "__main__":
