@@ -9,51 +9,29 @@ Mendukung tiga domain asesmen klinis secara otomatis maupun *real-time* melalui 
 
 ---
 
+## ⚠️ Penting
+- Alat bantu, **bukan alat diagnosis**. Hasil harus diverifikasi fisioterapis.
+- Gunakan data pasien hanya dengan persetujuan. File unggahan disimpan sementara dan dihapus setelah 1 jam (saat dashboard dipakai lagi); cache di memori tidak termasuk.
+
 ## 📂 Struktur Proyek
 
 ```text
-~/physio-ai/
-├── src/
-│   ├── dashboard.py            # Dashboard utama Streamlit (Upload, GDrive, Webcam Live)
-│   ├── cli.py                  # CLI entry point (posture, movement, gait, webcam)
-│   ├── analysis/
-│   │   ├── posture.py          # Analisis postur (IMAGE & VIDEO/live frame mode)
-│   │   ├── movement.py         # Analisis gerakan sendi, ROM, repetisi & kecepatan
-│   │   └── gait.py             # Analisis siklus jalan (stride, cadence, symmetry)
-│   ├── reports/
-│   │   └── generator.py        # Generator laporan klinis (Ollama llama3 + fallback template)
-│   └── data/
-│       └── gait_contract.json  # Skema kontrak data M4 ↔ Armbian (ICF/HAL)
-├── models/mediapipe/
-│   └── pose_landmarker_heavy.task  # Model MediaPipe Pose Landmarker (lokal)
-├── scripts/
-│   ├── analyze_gait.py         # Batch ekstraksi landmark CSV + preview frame
-│   └── plot_rom.py             # Visualisasi komparasi ROM Pre vs Post intervensi
-├── tests/                      # Unit & integration tests (termasuk Streamlit AppTest)
-├── app.py                      # FastAPI web endpoint alternatif
-├── analyzer.py                 # Engine ekstraksi CSV/JSON untuk pipeline batch
-├── gdrive_pipeline.py          # Pipeline Google Drive via Samba mount
-├── drive_bridge.py             # Hybrid pipeline M4 ↔ Armbian via SCP
-├── Makefile                    # Shortcut perintah operasional
-└── requirements.txt            # Daftar dependensi Python
+src/        dashboard Streamlit, CLI, analisis, laporan
+scripts/    ekstraksi landmark & plot ROM
+models/     model MediaPipe (sudah ikut di repo)
+notebooks/  contoh alur analisis
+tests/      unit & integration test
+archive/    kode lama
 ```
 
----
+## 🚀 Instalasi (Python 3.12)
 
-## 🚀 Instalasi & Persiapan
-
-1. **Aktifkan *virtual environment* & pasang dependensi:**
-   ```bash
-   cd ~/physio-ai
-   source venv/bin/activate
-   pip install -r requirements.txt
-   ```
-
-2. **Pastikan model MediaPipe tersedia:**
-   File model lokal berada di `models/mediapipe/pose_landmarker_heavy.task` (~29 MB).
-
-3. **(Opsional) Aktifkan Local LLM untuk AI Report naratif:**
-   Jika [Ollama](https://ollama.com) terpasang dengan model `llama3` (`ollama pull llama3`), generator laporan otomatis menyusun narasi klinis Bahasa Indonesia menggunakan LLM lokal. Jika Ollama tidak aktif, sistem otomatis beralih ke **laporan template klinis terstruktur** tanpa error atau jeda tunggu.
+```bash
+git clone https://github.com/qientproject-collab/physio-ai.git
+cd physio-ai
+make setup
+make dashboard
+```
 
 ---
 

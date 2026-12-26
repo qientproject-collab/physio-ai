@@ -446,13 +446,17 @@ class ROMAnalyzer:
         min_a = float(np.min(arr))
         max_a = float(np.max(arr))
         rom_deg = max(0.0, max_a - min_a)
-        return assess_joint_rom(
+        res = assess_joint_rom(
             joint=joint,
             measured_rom_deg=rom_deg,
             side=side,
             min_angle_deg=min_a,
             max_angle_deg=max_a,
         )
+        if rom_deg < 10.0:  # sendi tidak digerakkan: jangan disebut terbatas
+            res.status, res.color, res.deficit_deg = "not_assessed", "gray", 0.0
+            res.recommendation = f"{res.label} ({side}): gerakan < 10°, tidak dinilai. Ulangi atau ukur manual."
+        return res
 
     def summarize_joint_history(
         self,
@@ -502,6 +506,11 @@ class ROMAnalyzer:
         restricted_count = sum(1 for r in results if r.status == "restricted")
         overall_status = "normal" if restricted_count == 0 else "restricted"
         recs = [r.recommendation for r in results if r.status == "restricted"]
+        skipped = [r.recommendation for r in results if r.status == "not_assessed"]
+        if skipped:
+            recs += skipped
+            if not restricted_count:
+                overall_status = "not_assessed"
         if not recs:
             recs = [
                 "Seluruh sendi yang dievaluasi memiliki ROM dalam batas klinis normal."
@@ -568,6 +577,9 @@ class ROMAnalyzer:
             else:
                 right_cnt = sum(1 for v in votes if v == "right")
                 dominant_sides[j] = "right" if right_cnt > len(votes) / 2 else "left"
+
+        for j, votes in side_votes.items():  # jangan campur sudut kiri dan kanan
+            history[j] = [a for a, v in zip(history[j], votes) if v == dominant_sides[j]]
 
         return self.summarize_joint_history(
             history, sides=dominant_sides, joints=target_joints

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Launch AI'm Physio Dashboard
-cd /Users/fahminurqolbi/physio-ai
+cd "$(dirname "$0")" || exit 1
 echo "Starting AI'm Physio Dashboard..."
 echo "Buka browser: http://localhost:8501"
 echo "Tekan Ctrl+C untuk berhenti"

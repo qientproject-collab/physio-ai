@@ -191,6 +191,7 @@ class PostureAnalyzer:
         ear_l = np.array([lm[LEFT_EAR]["x"], lm[LEFT_EAR]["y"]])
         ear_r = np.array([lm[RIGHT_EAR]["x"], lm[RIGHT_EAR]["y"]])
         head_tilt = self._angle_from_vertical(nose, ear_l, ear_r)
+        head_tilt = -head_tilt  # konvensi sama dengan bahu/panggul: >0 = sisi kiri lebih rendah
 
         hip_l = np.array([lm[LEFT_HIP]["x"], lm[LEFT_HIP]["y"]])
         hip_r = np.array([lm[RIGHT_HIP]["x"], lm[RIGHT_HIP]["y"]])
@@ -208,6 +209,18 @@ class PostureAnalyzer:
         # The old code derived both from the same vector, so any sideways lean
         # was mislabelled "flexion" and "extension" could never trigger.
         view = "side" if shoulder_width < SIDE_VIEW_RATIO * torso_len else "frontal"
+
+        def seen(*ids):
+            return all(lm[i]["visibility"] >= MIN_VISIBILITY for i in ids)
+
+        # Kemiringan kiri-kanan hanya terukur dari tampak depan/belakang.
+        frontal_view = view == "frontal"
+        if not (frontal_view and seen(11, 12)):
+            shoulder_tilt = None
+        if not (frontal_view and seen(7, 8)):
+            head_tilt = None
+        if not (frontal_view and seen(23, 24)):
+            pelvic_tilt = None
 
         sagittal_angle = 0.0
         frontal_angle = 0.0
@@ -256,16 +269,22 @@ class PostureAnalyzer:
         else:
             scoliosis_status = "severe"
 
-        # Include both planes in alignment description
-        alignment_desc = f"{alignment} (sagittal: {sagittal_angle:.1f}°, frontal: {frontal_angle:.1f}°)"
+        trunk_seen = seen(11, 12, 23, 24)
+        fa = f"{frontal_angle:.1f}°" if frontal_view and trunk_seen else "n/a"
+        sa = f"{sagittal_angle:.1f}°" if not frontal_view and trunk_seen else "n/a"
+        if not trunk_seen:
+            alignment, scoliosis_status = "tidak dinilai", "not_assessed"
+        if scoliosis_status == "not_assessed":
+            scoliosis_index = None
+        alignment_desc = f"{alignment} (sagittal: {sa}, frontal: {fa})"
 
         recommendations = self._generate_recommendations(shoulder_tilt, head_tilt, alignment_desc,
                                                          scoliosis_status, scoliosis_diff)
 
         return PostureReport(
-            shoulder_tilt_deg=round(float(shoulder_tilt), 1),
-            head_tilt_deg=round(float(head_tilt), 1),
-            pelvic_tilt_deg=round(float(pelvic_tilt), 1),
+            shoulder_tilt_deg=None if shoulder_tilt is None else round(float(shoulder_tilt), 1),
+            head_tilt_deg=None if head_tilt is None else round(float(head_tilt), 1),
+            pelvic_tilt_deg=None if pelvic_tilt is None else round(float(pelvic_tilt), 1),
             spinal_alignment=alignment_desc,
             scoliosis_index=scoliosis_index,
             scoliosis_status=scoliosis_status,
@@ -342,12 +361,12 @@ class PostureAnalyzer:
         scoliosis_status: str = "normal", scoliosis_diff: float = 0.0
     ) -> List[str]:
         recs = []
-        if abs(shoulder_tilt) > 5:
+        if shoulder_tilt is not None and abs(shoulder_tilt) > 5:
             side = "left" if shoulder_tilt > 0 else "right"
             recs.append(
                 f"Shoulder tilt: {side} shoulder is lower. Try scapular retraction exercises."
             )
-        if abs(head_tilt) > 10:
+        if head_tilt is not None and abs(head_tilt) > 10:
             recs.append("Head tilt detected. Practice chin tucks to realign cervical spine.")
         if "flexion" in alignment_desc:
             recs.append(
@@ -367,7 +386,10 @@ class PostureAnalyzer:
                 "Konsultasikan fisioterapis untuk evaluasi klinis."
             )
         if not recs:
-            recs.append("Posture within normal range. Maintain current posture awareness.")
+            if shoulder_tilt is None or "tidak dinilai" in alignment_desc:
+                recs.append("Sebagian ukuran tidak dapat dinilai dari foto ini (n/a).")
+            else:
+                recs.append("Posture within normal range. Maintain current posture awareness.")
         return recs
 
     def close(self):
