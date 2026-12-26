@@ -100,7 +100,7 @@ def main():
     # gait
     g = sub.add_parser("analyze-gait", help="Analyze gait from video")
     g.add_argument("video", type=str, help="Path to video file")
-    g.add_argument("--scale", type=float, default=1.0, help="Pixel-to-cm scale factor")
+    g.add_argument("--scale", type=float, default=None, help="cm per piksel; kosong = jarak tidak dihitung")
     g.set_defaults(func=cmd_analyze_gait)
 
     # movement

@@ -16,6 +16,10 @@ Konsultasikan fisioterapis/ahli untuk evaluasi & penanganan.
 """
 
 
+def _unit(value, unit):
+    return "n/a (tidak terukur/belum dikalibrasi)" if value is None else f"{value} {unit}"
+
+
 class ReportGenerator:
     """Generates therapy reports from analysis results using Ollama or template fallback."""
 
@@ -172,20 +176,20 @@ class ReportGenerator:
         """Baris metrik per tipe report."""
         if report_type == "posture":
             return [
-                f"Kemiringan bahu: {data.get('shoulder_tilt_deg', 0)}°",
-                f"Kemiringan kepala: {data.get('head_tilt_deg', 0)}°",
-                f"Kemiringan panggul: {data.get('pelvic_tilt_deg', 0)}°",
+                f"Kemiringan bahu: {_unit(data.get('shoulder_tilt_deg'), '°')}",
+                f"Kemiringan kepala: {_unit(data.get('head_tilt_deg'), '°')}",
+                f"Kemiringan panggul: {_unit(data.get('pelvic_tilt_deg'), '°')}",
                 f"Alignment tulang belakang: {data.get('spinal_alignment', 'unknown')}",
-                f"Trunk Lean (Frontal): {data.get('scoliosis_index', 0)}° ({data.get('scoliosis_status', 'normal')})",
-                f"Skor asimetri: {data.get('asymmetry_score', 0)}",
+                f"Trunk Lean (Frontal): {_unit(data.get('scoliosis_index'), '°')} ({data.get('scoliosis_status', 'normal')})",
+                f"Skor asimetri: {data.get('asymmetry_score') if data.get('asymmetry_score') is not None else 'n/a'}",
             ]
         if report_type == "gait":
             return [
-                f"Stride length: {data.get('stride_length_cm', 0)} cm",
-                f"Cadence: {data.get('cadence_steps_per_min', 0)} langkah/menit",
-                f"Kecepatan: {data.get('velocity_cm_per_s', 0)} cm/detik",
-                f"Rasio stance: {data.get('stance_ratio', 0)}",
-                f"Simetri langkah: {data.get('step_symmetry', 0)}",
+                f"Stride length: {_unit(data.get('stride_length_cm'), 'cm')}",
+                f"Cadence: {data.get('cadence_steps_per_min') if data.get('cadence_steps_per_min') is not None else 'n/a'} langkah/menit",
+                f"Kecepatan: {_unit(data.get('velocity_cm_per_s'), 'cm/detik')}",
+                f"Rasio stance: {data.get('stance_ratio') if data.get('stance_ratio') is not None else 'n/a'}",
+                f"Simetri langkah: {data.get('step_symmetry') if data.get('step_symmetry') is not None else 'n/a'}",
                 f"Fleksi lutut puncak: {data.get('knee_flexion_deg', 0)}°",
                 f"Fleksi pinggul puncak: {data.get('hip_flexion_deg', 0)}°",
             ]
@@ -224,12 +228,12 @@ class ReportGenerator:
 {patient_block}
 
 Findings:
-- Shoulder tilt: {data.get('shoulder_tilt_deg', 0)}° ({'left' if data.get('shoulder_tilt_deg', 0) > 0 else 'right'} shoulder lower)
-- Head tilt: {data.get('head_tilt_deg', 0)}°
-- Pelvic tilt: {data.get('pelvic_tilt_deg', 0)}°
+- Shoulder tilt: {_unit(data.get('shoulder_tilt_deg'), '°')} (positive = left shoulder lower)
+- Head tilt: {_unit(data.get('head_tilt_deg'), '°')}
+- Pelvic tilt: {_unit(data.get('pelvic_tilt_deg'), '°')}
 - Spinal alignment: {data.get('spinal_alignment', 'unknown')}
-- Trunk Lean (Frontal): {data.get('scoliosis_index', 0)}° ({data.get('scoliosis_status', 'normal')})
-- Asymmetry: {data.get('asymmetry_score', 0)}
+- Trunk Lean (Frontal): {_unit(data.get('scoliosis_index'), '°')} ({data.get('scoliosis_status', 'normal')})
+- Asymmetry: {data.get('asymmetry_score') if data.get('asymmetry_score') is not None else 'n/a'}
 
 ICF mapping:
 {icf_block}
@@ -256,11 +260,11 @@ Mention ICF domains (b145, d450, dll) yang terdampak.
 {patient_block}
 
 Findings:
-- Stride length: {data.get('stride_length_cm', 0)} cm
-- Cadence: {data.get('cadence_steps_per_min', 0)} steps/min
-- Velocity: {data.get('velocity_cm_per_s', 0)} cm/s
-- Stance ratio: {data.get('stance_ratio', 0)} (normal: 0.60)
-- Step symmetry: {data.get('step_symmetry', 0)} (1.0 = perfect symmetry)
+- Stride length: {_unit(data.get('stride_length_cm'), 'cm')}
+- Cadence: {data.get('cadence_steps_per_min') if data.get('cadence_steps_per_min') is not None else 'n/a'} steps/min
+- Velocity: {_unit(data.get('velocity_cm_per_s'), 'cm/s')}
+- Stance ratio: {data.get('stance_ratio') if data.get('stance_ratio') is not None else 'n/a'} (normal: 0.60)
+- Step symmetry: {data.get('step_symmetry') if data.get('step_symmetry') is not None else 'n/a'} (1.0 = perfect symmetry)
 - Peak knee flexion: {data.get('knee_flexion_deg', 0)}°
 - Peak hip flexion: {data.get('hip_flexion_deg', 0)}°
 

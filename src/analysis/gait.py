@@ -33,9 +33,9 @@ def _validate_model_path(model_path: str) -> str:
 
 @dataclass
 class GaitMetrics:
-    stride_length_cm: float
+    stride_length_cm: Optional[float]
     cadence_steps_per_min: float
-    velocity_cm_per_s: float
+    velocity_cm_per_s: Optional[float]
     stance_ratio: float
     step_symmetry: float
     knee_flexion_deg: float
@@ -145,8 +145,8 @@ def _runs(labels: List[str]) -> List[tuple]:
 class GaitAnalyzer:
     MODEL_PATH = DEFAULT_MODEL_PATH
 
-    def __init__(self, pixel_scale: float = 1.0, model_path: Optional[str] = None):
-        self.pixel_scale = float(pixel_scale)
+    def __init__(self, pixel_scale: Optional[float] = None, model_path: Optional[str] = None):
+        self.pixel_scale = float(pixel_scale or 0.0)  # 0 = belum dikalibrasi
         self.model_path = _validate_model_path(model_path or self.MODEL_PATH)
         self._landmarker: Optional[vision.PoseLandmarker] = None
         self._last_timestamp_ms: int = 0
@@ -171,12 +171,11 @@ class GaitAnalyzer:
 
     @staticmethod
     def estimate_pixel_scale(
-        hip_ankle_px: float, leg_length_cm: float = 50.0, frame_width_px: int = 0
+        hip_ankle_px: float, leg_length_cm: float = 0.0, frame_width_px: int = 0
     ) -> float:
         """P2-1: auto-calibration pixel scale dari panjang tungkai yang terdeteksi.
 
-        Asumsi anatomis: panjang tungkai (hip→ankle) ≈ 50 cm untuk dewasa (≈ 0.43 tinggi badan
-        rata-rata 165 cm). pixel_scale = panjang_cm / panjang_px.
+        Panjang tungkai harus diukur per pasien. pixel_scale = panjang_cm / panjang_px.
         Clamped ke [0.01, 10.0] agar outlier tidak merusak metrik gait.
         """
         if hip_ankle_px <= 0 or leg_length_cm <= 0:
@@ -258,7 +257,7 @@ class GaitAnalyzer:
             "ankle_l_x": float(ankle_l[0]),
             "ankle_r_x": float(ankle_r[0]),
             "step_spread_px": step_spread_px,
-            "stride_est_cm": round(stride_est_cm, 1),
+            "stride_est_cm": round(stride_est_cm, 1) if scale > 0 else None,
             "knee_flexion_deg": round(knee_flex, 1),
             "hip_flexion_deg": round(hip_flex, 1),
             "landmarks": landmarks,
@@ -305,12 +304,10 @@ class GaitAnalyzer:
             # (divide by 120, not 60, because cadence counts individual steps not full strides)
             velocity = stride_length * cadence / 120.0 if cadence > 0 else 0.0
         else:
-            stride_length = spread_stride_cm
-            cadence = 0.0
-            velocity = 0.0
+            stride_length = cadence = velocity = None  # siklus tidak cukup
 
         # Compute actual stance ratio from heel-strike to toe-off per leg
-        stance_ratio = 0.6  # default fallback
+        stance_ratio = None  # n/a bila tidak terukur
         if len(heel_strikes) >= 4:
             hl = np.array([s["heel_l_y"] for s in samples], dtype=float) if "heel_l_y" in samples[0] else None
             hr = np.array([s["heel_r_y"] for s in samples], dtype=float) if "heel_r_y" in samples[0] else None
@@ -333,8 +330,8 @@ class GaitAnalyzer:
                 total_cycle = (len(stance_times_l) + len(stance_times_r)) * mean_cycle_s if len(heel_strikes) > 1 else duration_s
                 if total_cycle > 0 and total_stance > 0:
                     stance_ratio = min(0.8, max(0.3, total_stance / total_cycle))
-        step_symmetry = 1.0
-        if "heel_l_y" in samples[0] and "heel_r_y" in samples[0]:
+        step_symmetry = None
+        if len(heel_strikes) >= 2 and "heel_l_y" in samples[0] and "heel_r_y" in samples[0]:
             hl = np.array([s["heel_l_y"] for s in samples], dtype=float)
             hr = np.array([s["heel_r_y"] for s in samples], dtype=float)
             rom_l = float(np.ptp(hl))
@@ -342,7 +339,7 @@ class GaitAnalyzer:
             if rom_l + rom_r > 2.0:
                 step_symmetry = float(np.clip(1.0 - abs(rom_l - rom_r) / (rom_l + rom_r), 0.0, 1.0))
 
-        if len(heel_strikes) >= 4:
+        if len(heel_strikes) >= 4 and step_symmetry is not None:
             intervals = np.diff(times[heel_strikes])
             odd_i = intervals[1::2]
             even_i = intervals[::2]
@@ -377,18 +374,18 @@ class GaitAnalyzer:
                 }
 
         recs = self._recommendations(
-            round(velocity, 1),
-            round(cadence, 1),
-            round(step_symmetry, 2),
+            None if velocity is None else round(velocity, 1),
+            None if cadence is None else round(cadence, 1),
+            None if step_symmetry is None else round(step_symmetry, 2),
             phase_symmetry=phase_sym_summary if len(heel_strikes) >= 4 else None,
         )
 
         return GaitMetrics(
-            stride_length_cm=round(stride_length, 1),
-            cadence_steps_per_min=round(cadence, 1),
-            velocity_cm_per_s=round(velocity, 1),
-            stance_ratio=round(stance_ratio, 2),
-            step_symmetry=round(step_symmetry, 2),
+            stride_length_cm=round(stride_length, 1) if scale > 0 and stride_length is not None else None,
+            cadence_steps_per_min=None if cadence is None else round(cadence, 1),
+            velocity_cm_per_s=round(velocity, 1) if scale > 0 and velocity is not None else None,
+            stance_ratio=None if stance_ratio is None else round(stance_ratio, 2),
+            step_symmetry=None if step_symmetry is None else round(step_symmetry, 2),
             knee_flexion_deg=round(knee_flexion, 1),
             hip_flexion_deg=round(hip_flexion, 1),
             recommendations=recs,
@@ -445,16 +442,16 @@ class GaitAnalyzer:
         # P2-1: auto-calibration dari hip→ankle di sample pertama yang valid
         if auto_calibrate and leg_length_cm and len(samples):
             # Estimate hip-ankle px from the first sample's landmarks (in original px)
-            first = samples[0]
-            lm = first.get("landmarks", {})
-            hip_l, hip_r = lm.get(23, {}), lm.get(24, {})
-            ank_l, ank_r = lm.get(27, {}), lm.get(28, {})
-            hip_x = (hip_l.get("x", 0) + hip_r.get("x", 0)) / 2.0
-            hip_y = (hip_l.get("y", 0) + hip_r.get("y", 0)) / 2.0
-            ank_x = (ank_l.get("x", 0) + ank_r.get("x", 0)) / 2.0
-            ank_y = (ank_l.get("y", 0) + ank_r.get("y", 0)) / 2.0
-            hip_ankle_px = float(np.hypot(ank_x - hip_x, ank_y - hip_y))
-            scale = self.estimate_pixel_scale(hip_ankle_px, leg_length_cm=leg_length_cm)
+            def leg(s, h, k, an):
+                p = s.get("landmarks", {})
+                if any(p.get(i, {}).get("visibility", 0) < 0.5 for i in (h, k, an)):
+                    return None
+                d = lambda i, j: np.hypot(p[i]["x"] - p[j]["x"], p[i]["y"] - p[j]["y"])
+                return float(d(h, k) + d(k, an))
+
+            sides = [[v for v in (leg(s, *ids) for s in samples) if v] for ids in ((23, 25, 27), (24, 26, 28))]
+            best = max(sides, key=len)
+            scale = self.estimate_pixel_scale(float(np.median(best)) if best else 0.0, leg_length_cm=leg_length_cm)
 
         return self.summarize_samples(
             samples, pixel_scale=scale, sample_fps=effective_fps
@@ -489,6 +486,9 @@ class GaitAnalyzer:
         symmetry: float,
         phase_symmetry: Optional[Dict[str, float]] = None,
     ) -> List[str]:
+        if cadence is None:
+            return ["Siklus langkah tidak cukup terdeteksi; rekam ulang dari samping."]
+        velocity = velocity or 0
         recs = []
         if 0 < velocity < 80:
             recs.append(
@@ -500,7 +500,7 @@ class GaitAnalyzer:
             recs.append(
                 f"Cadence {cadence} spm is low (normal: 90-120). Practice metronome-paced walking."
             )
-        if symmetry < 0.8:
+        if symmetry is not None and symmetry < 0.8:
             recs.append(
                 f"Step symmetry {symmetry} — asymmetry detected. Assess for unilateral weakness."
             )
@@ -834,7 +834,7 @@ class GaitAnalyzer:
 
 
 def analyze_gait_from_video(
-    video_path: str, pixel_scale: float = 1.0, model_path: Optional[str] = None
+    video_path: str, pixel_scale: Optional[float] = None, model_path: Optional[str] = None
 ) -> GaitMetrics:
     analyzer = GaitAnalyzer(pixel_scale=pixel_scale, model_path=model_path)
     try:

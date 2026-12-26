@@ -1,6 +1,6 @@
 #!/bin/bash
 # AI'm Physio Dashboard - Start silently in background
-cd /Users/fahminurqolbi/physio-ai
+cd "$(dirname "$0")" || exit 1
 
 # Cek kalau sudah jalan
 if curl -s -o /dev/null -w "%{http_code}" http://localhost:8501 | grep -q "200"; then

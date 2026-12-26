@@ -51,7 +51,10 @@ from src.edu_diagram import (
 )
 from src.reports.generator import ReportGenerator
 
+from src.upload_cache import prune_cache
+
 UPLOAD_CACHE_DIR = Path(tempfile.gettempdir()) / "aim_physio_uploads"
+prune_cache(UPLOAD_CACHE_DIR)
 MAX_WC_HISTORY = 300
 
 POSE_CONNECTIONS: Tuple[Tuple[int, int], ...] = (
@@ -400,22 +403,23 @@ def sniff_media_extension(head_bytes: bytes, filename_hint: str = "") -> str:
 
 def save_hashed_temp_file(content: bytes, filename_hint: str = "") -> Tuple[str, str]:
     """Persist uploaded/downloaded bytes keyed by SHA-256 hash and prune old temp files."""
-    UPLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    UPLOAD_CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     file_hash = hashlib.sha256(content).hexdigest()[:24]
     ext = sniff_media_extension(content[:32], filename_hint=filename_hint)
     target = UPLOAD_CACHE_DIR / f"{file_hash}{ext}"
-    if not target.is_file() or target.stat().st_size != len(content):
-        with open(target, "wb") as fp:
-            fp.write(content)
-            fp.flush()
+    try:
+        os.utime(target)  # segarkan umur dulu supaya tidak ikut terhapus
+        complete = target.stat().st_size == len(content)
+    except FileNotFoundError:
+        complete = False
+    if not complete:
+        target.write_bytes(content)
 
-    # Keep cache directory bounded to 24 recent files
-    files = sorted(UPLOAD_CACHE_DIR.glob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for stale in files[24:]:
-        try:
-            stale.unlink()
-        except OSError:
-            pass
+    prune_cache(UPLOAD_CACHE_DIR)
+
+
+def fmt_val(value, unit, digits=1):
+    return "n/a" if value is None else f"{value:.{digits}f} {unit}"
 
     return file_hash, str(target)
 
@@ -474,7 +478,7 @@ def gdrive_download(url: str, tmp_dir: Optional[str] = None) -> Optional[str]:
 def _run_media_analysis(
     local_path: str, 
     joint: str = "knee", 
-    pixel_scale: float = 0.5, 
+    pixel_scale: Optional[float] = None, 
     side: Optional[str] = None,
     mode: str = "Auto",
     leg_length_cm: Optional[float] = None,
@@ -556,7 +560,7 @@ def analyze_media_cached(
     file_hash: str, 
     local_path: str, 
     joint: str = "knee", 
-    pixel_scale: Optional[float] = 0.5, 
+    pixel_scale: Optional[float] = None, 
     side: Optional[str] = None,
     mode: str = "Auto",
     leg_length_cm: Optional[float] = None,
@@ -576,7 +580,7 @@ def analyze_media_cached(
 def detect_and_analyze(
     local_path: str,
     joint: str = "knee",
-    pixel_scale: Optional[float] = 0.5,
+    pixel_scale: Optional[float] = None,
     side: Optional[str] = None,
     file_hash: Optional[str] = None,
     mode: str = "Auto",
@@ -834,9 +838,9 @@ def process_webcam_step(
                     summary = asdict(gait_rep)
                     summary["instant_stride_cm"] = obs["stride_est_cm"]
                     hud = (
-                        f"Gait | Stride:{gait_rep.stride_length_cm:.1f}cm "
-                        f"Cadence:{gait_rep.cadence_steps_per_min:.0f}spm "
-                        f"Vel:{gait_rep.velocity_cm_per_s:.1f}cm/s"
+                        f"Gait | Stride:{fmt_val(gait_rep.stride_length_cm, 'cm')} "
+                        f"Cadence:{fmt_val(gait_rep.cadence_steps_per_min, 'spm', 0)} "
+                        f"Vel:{fmt_val(gait_rep.velocity_cm_per_s, 'cm/s')}"
                     )
                     state = {
                         "mode": "Gait",
@@ -897,9 +901,9 @@ def render_live_status(placeholder: Any, mode: str, state: dict, frame_count: in
 
         if mode == "Posture":
             m1, m2, m3, m4, m5 = st.columns(5)
-            m1.metric("Shoulder Tilt", f"{summary['shoulder_tilt_deg']}°")
-            m2.metric("Head Tilt", f"{summary['head_tilt_deg']}°")
-            m3.metric("Pelvic Tilt", f"{summary['pelvic_tilt_deg']}°")
+            m1.metric("Shoulder Tilt", fmt_val(summary['shoulder_tilt_deg'], "°"))
+            m2.metric("Head Tilt", fmt_val(summary['head_tilt_deg'], "°"))
+            m3.metric("Pelvic Tilt", fmt_val(summary['pelvic_tilt_deg'], "°"))
             m4.metric("Spinal Alignment", summary["spinal_alignment"])
             # P0-3: Rename "Scoliosis" → "Trunk Lean (Frontal)" + guardrail
             scoliosis_status = summary.get("scoliosis_status", "normal")
@@ -919,9 +923,9 @@ def render_live_status(placeholder: Any, mode: str, state: dict, frame_count: in
             m4.metric("Peak Velocity", f"{summary['peak_velocity']:.1f}°/s")
         elif mode == "Gait":
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Stride Length", f"{summary['stride_length_cm']:.1f} cm")
-            m2.metric("Cadence", f"{summary['cadence_steps_per_min']:.1f} spm")
-            m3.metric("Velocity", f"{summary['velocity_cm_per_s']:.1f} cm/s")
+            m1.metric("Stride Length", fmt_val(summary['stride_length_cm'], 'cm'))
+            m2.metric("Cadence", fmt_val(summary['cadence_steps_per_min'], 'spm'))
+            m3.metric("Velocity", fmt_val(summary['velocity_cm_per_s'], 'cm/s'))
             m4.metric("Knee Flexion", f"{summary['knee_flexion_deg']:.1f}°")
 
         st.caption(f"Frames diproses: {frame_count}")
@@ -1001,7 +1005,7 @@ def _init_session_state() -> None:
         "wc_results": [],
         "wc_mode": "Posture",
         "wc_joint": "knee",
-        "wc_scale": 0.5,
+        "wc_scale": None,
         "wc_last_state": None,
         "wc_max_frames": 0,
         "last_analysis": None,
@@ -1033,8 +1037,8 @@ def render_ai_report_section(
     st.subheader("👤 Identitas Pasien")
     col1, col2, col3 = st.columns(3)
     with col1:
-        patient_name = st.text_input("Nama", "Fahmi", key=f"{key_prefix}_pat_name")
-        age = st.number_input("Usia", min_value=0, max_value=120, value=30, key=f"{key_prefix}_pat_age")
+        patient_name = st.text_input("Nama", "", key=f"{key_prefix}_pat_name")
+        age = st.number_input("Usia", min_value=0, max_value=120, value=None, key=f"{key_prefix}_pat_age")
         gender = st.selectbox("Gender", ["Laki-laki", "Perempuan", "Lainnya"], key=f"{key_prefix}_pat_gender")
     with col2:
         height_cm = st.number_input("Tinggi (cm)", min_value=0.0, max_value=250.0, value=None, key=f"{key_prefix}_pat_height")
@@ -1056,13 +1060,13 @@ def render_ai_report_section(
                 for r in m.recommendations:
                     st.caption(f"  → {r}")
     else:
-        st.success("✅ ICF: Semua metrik dalam rentang normal")
+        st.success("✅ ICF: Tidak ada temuan dari metrik yang terukur (n/a tidak dinilai)")
 
     # Generate
     from src.patient import PatientIdentity
     patient_obj = PatientIdentity(
         name=patient_name or "Tanpa Nama",
-        age=int(age),
+        age=None if age is None else int(age),
         gender="male" if gender == "Laki-laki" else ("female" if gender == "Perempuan" else "other"),
         height_cm=float(height_cm) if height_cm else None,
         weight_kg=float(weight_kg) if weight_kg else None,
@@ -1485,14 +1489,14 @@ def _render_sitting_summary_block(
     report_payload = {
         "shoulder_tilt_deg": summary.get("shoulder_tilt_deg", 0.0),
         "head_tilt_deg": summary.get("head_tilt_deg", 0.0),
-        "pelvic_tilt_deg": 0.0,
+        "pelvic_tilt_deg": None,
         "spinal_alignment": (
             f"seated (CVA: {cva_val:.1f}°, lumbar flexion: {summary.get('lumbar_flexion_deg', 0.0)}°, "
             f"screen dist: {summary.get('screen_distance_cm', 0.0)} cm)"
         ),
-        "scoliosis_index": abs(float(summary.get("shoulder_tilt_deg", 0.0))),
-        "scoliosis_status": "normal",
-        "asymmetry_score": 0.0,
+        "scoliosis_index": None,
+        "scoliosis_status": "not_assessed",
+        "asymmetry_score": None,
         "cva_deg": cva_val,
         "forward_head": fhp,
         "lumbar_flexion_deg": summary.get("lumbar_flexion_deg", 0.0),
@@ -1793,6 +1797,9 @@ def _render_rom_report_view(report_dict: Dict[str, Any], key_prefix: str = "rom"
     )
 
 
+CAMERA_JOINTS = ("shoulder_flex", "shoulder_abduction", "elbow_flex", "hip_flex", "knee_flex")
+
+
 def render_rom_assessment_tab(
     camera_source: Optional[CamSource],
     frame_rotation: int,
@@ -1803,24 +1810,16 @@ def render_rom_assessment_tab(
     """Render tab 'ROM Assessment' berbasis JOINTS_25 dengan pemilih sendi, tabel, dan grafik ROM."""
     st.subheader("Asesmen Range of Motion (ROM Assessment — JOINTS_25)")
     st.caption(
-        "Evaluasi rentang gerak aktif terhadap ambang klinis fisioterapi pada 22 sendi JOINTS_25 "
+        "Evaluasi rentang gerak aktif terhadap ambang klinis fisioterapi pada sendi yang dapat diukur kamera 2D "
         "(status `normal` vs `restricted`)."
     )
 
-    default_subset = [
-        "shoulder_flex",
-        "elbow_flex",
-        "hip_flex",
-        "knee_flex",
-        "ankle_flex",
-        "cervical_flexion",
-        "lumbar_flexion",
-    ]
+    default_subset = list(CAMERA_JOINTS)
     col_sel1, col_sel2 = st.columns([3, 1])
     with col_sel1:
         picked_joints = st.multiselect(
             "Pilih sendi dari JOINTS_25 untuk dievaluasi",
-            options=list(JOINTS_25),
+            options=list(CAMERA_JOINTS),
             default=default_subset,
             format_func=lambda j: f"{get_clinical_threshold(j).label} ({j})",
             key="rom_joints_multiselect",
@@ -1834,7 +1833,7 @@ def render_rom_assessment_tab(
             key="rom_side_choice",
         )
 
-    active_joints: Tuple[str, ...] = tuple(picked_joints) if picked_joints else JOINTS_25
+    active_joints: Tuple[str, ...] = tuple(picked_joints) if picked_joints else CAMERA_JOINTS
     side_arg = None if side_choice == "Auto" else side_choice.lower()
 
     rom_mode = st.segmented_control(
@@ -2260,7 +2259,7 @@ def _render_primary_analysis_tab(
                 "Pixel Scale (cm/pixel)",
                 min_value=0.01,
                 max_value=10.0,
-                value=float(st.session_state.wc_scale),
+                value=st.session_state.wc_scale,
                 step=0.01,
             )
             st.caption("Side view: pastikan kamera sejajar tegak lurus dengan jalur jalan.")
@@ -2268,7 +2267,7 @@ def _render_primary_analysis_tab(
             st.caption("Berdiri 2–3 m dari kamera, seluruh tubuh terlihat dalam frame.")
 
         joint = st.session_state.wc_joint
-        scale = float(st.session_state.wc_scale)
+        scale = st.session_state.wc_scale
         side = st.session_state.get("wc_side", "Auto")
         side_param = None if side == "Auto" else side.lower()
 
@@ -2428,10 +2427,10 @@ def _render_primary_analysis_tab(
                             and getattr(hip_r, "visibility", 0) > 0.5
                         )
 
-                    metric_cols[0].metric("Shoulder Tilt", f"{summary.get('shoulder_tilt_deg', 0):.1f}°")
-                    metric_cols[1].metric("Head Tilt", f"{summary.get('head_tilt_deg', 0):.1f}°")
+                    metric_cols[0].metric("Shoulder Tilt", fmt_val(summary.get('shoulder_tilt_deg'), "°"))
+                    metric_cols[1].metric("Head Tilt", fmt_val(summary.get('head_tilt_deg'), "°"))
                     if pelvis_ok:
-                        metric_cols[2].metric("Pelvic Tilt", f"{summary.get('pelvic_tilt_deg', 0):.1f}°")
+                        metric_cols[2].metric("Pelvic Tilt", fmt_val(summary.get('pelvic_tilt_deg'), "°"))
                     else:
                         metric_cols[2].metric("Pelvic Tilt", "N/A")
                         st.warning("Hip tidak terdeteksi — pastikan pinggul terlihat penuh di frame. "
@@ -2440,7 +2439,7 @@ def _render_primary_analysis_tab(
                     st.caption(f"Spinal alignment: {summary.get('spinal_alignment', 'N/A')}")
                     if pelvis_ok:
                         st.caption(
-                            f"ℹ️ Pelvic tilt {summary.get('pelvic_tilt_deg', 0):.1f}° = sudut garis "
+                            f"ℹ️ Pelvic tilt {fmt_val(summary.get('pelvic_tilt_deg'), '°')} = sudut garis "
                             f"hip-kiri ↔ hip-kanan terhadap horizontal. "
                             f">5° asimetri; >10° perlu evaluasi klinis."
                         )
@@ -2450,9 +2449,9 @@ def _render_primary_analysis_tab(
                     metric_cols[2].metric("Reps", str(summary.get('rep_count', 0)))
                     metric_cols[3].metric("Avg Angle", f"{summary.get('avg_angle', 0):.1f}°")
                 elif wc_mode == "Gait":
-                    metric_cols[0].metric("Cadence", f"{summary.get('cadence_steps_per_min', 0):.0f} spm")
-                    metric_cols[1].metric("Stride", f"{summary.get('stride_length_cm', 0):.0f} cm")
-                    metric_cols[2].metric("Velocity", f"{summary.get('velocity_cm_per_s', 0):.0f} cm/s")
+                    metric_cols[0].metric("Cadence", fmt_val(summary.get('cadence_steps_per_min'), 'spm', 0))
+                    metric_cols[1].metric("Stride", fmt_val(summary.get('stride_length_cm'), 'cm', 0))
+                    metric_cols[2].metric("Velocity", fmt_val(summary.get('velocity_cm_per_s'), 'cm/s', 0))
                     metric_cols[3].metric("Symmetry", f"{summary.get('step_symmetry_ratio', 1.0):.2f}")
                     if "knee_flexion_deg" in summary:
                         st.caption(f"Knee flex: {summary.get('knee_flexion_deg', 0):.0f}° | Hip flex: {summary.get('hip_flexion_deg', 0):.0f}°")
@@ -2552,12 +2551,12 @@ def _render_primary_analysis_tab(
                         "Pixel Scale cm/px",
                         min_value=0.01,
                         max_value=10.0,
-                        value=0.5,
+                        value=None,
                         step=0.01,
                     )
                     upload_leg_cm = None
                     st.caption(
-                        "💡 Kalibrasi: ukur objek diketahui di video (mis. panjang kaki 50 cm), "
+                        "💡 Kalibrasi: ukur objek diketahui di video (mis. penggaris 100 cm), "
                         "hitung berapa pixel, lalu cm/pixel = panjang_cm / panjang_px."
                     )
                 else:
@@ -2565,13 +2564,13 @@ def _render_primary_analysis_tab(
                         "Panjang tungkai cm (hip→ankle)",
                         min_value=30.0,
                         max_value=90.0,
-                        value=50.0,
+                        value=None,
                         step=1.0,
                         key="upload_leg_cm",
                     )
                     st.caption(
                         "Auto-calibrate: ukur hip→ankle dari video, lalu cm/px = "
-                        f"tungkai_cm / tungkai_px. (asumsi dewasa ≈ 50 cm)"
+                        f"tungkai_cm / tungkai_px. Ukur per pasien; kosong = jarak dan kecepatan tidak dihitung."
                     )
                     upload_scale = None  # sinyal: gunakan auto-calibrate
             # P0-2: Sisi L/R per klip
@@ -2603,7 +2602,7 @@ def _render_primary_analysis_tab(
                 raw_bytes = uploaded.getvalue()
                 file_hash, local_path = save_hashed_temp_file(raw_bytes, filename_hint=uploaded.name)
                 auto_cal = upload_scale is None
-                cache_key = f"{file_hash}:{upload_joint}:{upload_scale}:{upload_side}:{upload_mode}:{auto_cal}"
+                cache_key = f"{file_hash}:{upload_joint}:{upload_scale}:{upload_side}:{upload_mode}:{auto_cal}:{upload_leg_cm}"
                 prev = st.session_state.get("last_analysis")
                 if not prev or prev.get("cache_key") != cache_key:
                     with st.spinner("Mendeteksi tipe & menganalisis..."):
@@ -2639,7 +2638,7 @@ def _render_primary_analysis_tab(
                             auto_calibrate=auto_cal,
                         )
                     st.session_state.last_analysis = {
-                        "cache_key": f"gdrive:{gurl}:{upload_joint}:{upload_scale}:{upload_side}:{upload_mode}:{auto_cal}",
+                        "cache_key": f"gdrive:{gurl}:{upload_joint}:{upload_scale}:{upload_side}:{upload_mode}:{auto_cal}:{upload_leg_cm}",
                         "filename": os.path.basename(local_path),
                         "result": res,
                     }

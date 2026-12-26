@@ -82,6 +82,8 @@ def map_to_icf(report_type: str, data: dict) -> List[ICFMapping]:
         List[ICFMapping] — kosong jika semua metrik normal.
     """
     mappings: List[ICFMapping] = []
+    if report_type == "gait" and "cadence_steps_per_min" in data and data["cadence_steps_per_min"] is None:
+        return mappings  # siklus jalan tidak terukur
     for key, threshold, direction, domain, code, desc in _ICF_RULES:
         val = data.get(key)
         if val is None:
@@ -158,7 +160,7 @@ def _recommend_for(domain: str, key: str, val: float) -> List[str]:
 def icf_to_report_lines(mappings: List[ICFMapping]) -> List[str]:
     """Konversi list ICFMapping ke baris report .txt."""
     if not mappings:
-        return ["ICF MAPPING: Tidak ada batasan fungsional terdeteksi (semua metrik normal)."]
+        return ["ICF MAPPING: Tidak ada batasan fungsional terdeteksi dari metrik yang terukur."]
     lines = ["ICF MAPPING:"]
     for m in mappings:
         lines.append(f"  [{m.code}] Level {m.level}/4 (WHO qualifier)")
@@ -172,7 +174,7 @@ def icf_to_report_lines(mappings: List[ICFMapping]) -> List[str]:
 def icf_summary_label(mappings: List[ICFMapping]) -> str:
     """Label singkat untuk dashboard: 'Normal' / '1 domain terdampak' / dll."""
     if not mappings:
-        return "Semua metrik dalam rentang normal"
+        return "Tidak ada temuan (normal hanya untuk metrik terukur)"
     domains = sorted({m.domain for m in mappings})
     if len(domains) == 1:
         return f"1 domain ICF terdampak: {domains[0]}"

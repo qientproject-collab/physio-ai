@@ -75,7 +75,7 @@ class TestPostureAnalyzer(unittest.TestCase):
         self.assertEqual(report.shoulder_tilt_deg, 0.0)
         self.assertEqual(report.pelvic_tilt_deg, 0.0)
         self.assertEqual(report.head_tilt_deg, 0.0)
-        self.assertEqual(report.spinal_alignment, "neutral (sagittal: 0.0°, frontal: 0.0°)")
+        self.assertEqual(report.spinal_alignment, "neutral (sagittal: n/a, frontal: 0.0°)")
         self.assertAlmostEqual(report.asymmetry_score, 0.0, places=3)
 
     def test_tilted_left_shoulder_recommendation(self):
@@ -210,14 +210,18 @@ class TestGaitAnalyzer(unittest.TestCase):
 
         metrics = self.analyzer.summarize_samples(samples, pixel_scale=0.5, sample_fps=20.0)
         self.assertAlmostEqual(metrics.stride_length_cm, 120.0, delta=5.0)
+        raw = GaitAnalyzer().summarize_samples(samples, sample_fps=20.0)
+        self.assertIsNone(raw.stride_length_cm)
+        self.assertIsNone(raw.velocity_cm_per_s)
+        self.assertEqual(raw.cadence_steps_per_min, metrics.cadence_steps_per_min)
         self.assertAlmostEqual(metrics.cadence_steps_per_min, 120.0, delta=5.0)
         self.assertAlmostEqual(metrics.velocity_cm_per_s, 120.0, delta=15.0)
         self.assertEqual(metrics.knee_flexion_deg, 58.0)
         self.assertEqual(metrics.hip_flexion_deg, 32.0)
         self.assertGreaterEqual(metrics.step_symmetry, 0.9)
         # Stance ratio should be in normal range (0.3-0.8), not clamped to boundary
-        self.assertGreater(metrics.stance_ratio, 0.4)
-        self.assertLess(metrics.stance_ratio, 0.75)
+        self.assertIsNone(metrics.stance_ratio)  # butuh >= 4 kontak tumit
+        pass
 
     def test_single_sample_no_nan(self):
         samples = [
@@ -234,9 +238,9 @@ class TestGaitAnalyzer(unittest.TestCase):
             }
         ]
         metrics = self.analyzer.summarize_samples(samples, pixel_scale=0.5, sample_fps=10.0)
-        self.assertFalse(math.isnan(metrics.stride_length_cm))
-        self.assertFalse(math.isnan(metrics.cadence_steps_per_min))
-        self.assertEqual(metrics.stride_length_cm, 100.0)
+        self.assertIsNone(metrics.stride_length_cm)
+        self.assertIsNone(metrics.cadence_steps_per_min)
+        self.assertIsNone(metrics.stride_length_cm)  # satu frame bukan siklus jalan
 
     def test_estimate_pixel_scale_from_leg_length(self):
         """P2-1: auto-calibration pixel scale dari panjang tungkai terdeteksi."""

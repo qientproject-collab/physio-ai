@@ -285,6 +285,7 @@ class MovementAnalyzer:
         base_ts = self._last_timestamp_ms + 1
 
         angles: List[float] = []
+        sides: List[str] = []
         frame_idx = 0
         try:
             while cap.isOpened():
@@ -298,9 +299,14 @@ class MovementAnalyzer:
                         # P0-2: Kunci sisi L/R per klip
                         if side is None or frame_res["side"] == side:
                             angles.append(frame_res["angle"])
+                            sides.append(frame_res["side"])
                 frame_idx += 1
         finally:
             cap.release()
+
+        if sides:  # jangan campur sudut kiri dan kanan
+            main = max(set(sides), key=sides.count)
+            angles = [a for a, s in zip(angles, sides) if s == main]
 
         return self.summarize_angles(angles, joint=joint, sample_fps=effective_fps)
 
